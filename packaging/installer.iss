@@ -1,6 +1,6 @@
 ; Killcam installer (Inno Setup 6). Built by .github/workflows/build.yml
 #ifndef AppVersion
-  #define AppVersion "3.2.0"
+  #define AppVersion "3.3.0"
 #endif
 
 [Setup]

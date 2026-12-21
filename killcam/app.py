@@ -21,7 +21,7 @@ from .dialogs import ExportDialog, SettingsDialog, StartDialog
 from .engine import Clip, Project, TextStyle, PRESETS
 from .inspector import Inspector
 from .monitor import Monitor
-from .panels import MediaPanel, HighlightsPanel, AIPanel, CaptionsPanel, AudioPanel, OverlaysPanel, RecordPanel, LibraryPanel
+from .panels import MediaPanel, HighlightsPanel, AIPanel, CaptionsPanel, AudioPanel, OverlaysPanel, RecordPanel
 from .hotkeys import GlobalHotkeys
 from .widgets import Worker
 from .theme import STYLE, ACCENT, MUTED, fmt_short
@@ -42,7 +42,7 @@ TRANSITIONS = {"None": "None", "Fade": "fade", "Dip to black": "fadeblack", "Fla
                "Dissolve": "dissolve", "Slide left": "slideleft", "Slide up": "slideup", "Wipe": "wipeleft",
                "Smooth wipe": "smoothleft", "Circle open": "circleopen", "Radial": "radial", "Pixelize": "pixelize",
                "Zoom in": "zoomin", "Squeeze": "squeezeh"}
-RAIL = [("record", "record", "Record"), ("library", "film", "Library"), ("media", "media", "Media"), ("highlights", "bolt", "Highlights"), ("ai", "sparkles", "AI"),
+RAIL = [("clips", "film", "Clips"), ("record", "record", "Record"), ("media", "media", "Media"), ("highlights", "bolt", "Highlights"), ("ai", "sparkles", "AI"),
         ("captions", "captions", "Captions"), ("audio", "music", "Audio"), ("overlays", "layers", "Overlays")]
 
 
@@ -136,15 +136,18 @@ class MainWindow(QMainWindow, ToastHost):
         self.title_lbl = QLabel("Untitled"); self.title_lbl.setObjectName("h1")
         self.dirty_lbl = muted("", False)
         tl.addWidget(self.title_lbl); tl.addWidget(self.dirty_lbl); tl.addSpacing(10)
+        self._editor_only = [self.title_lbl, self.dirty_lbl]
         self.b_undo = icon_button("undo", "Undo (Ctrl+Z)", self.undo); self.b_redo = icon_button("redo", "Redo (Ctrl+Shift+Z)", self.redo)
         tl.addWidget(self.b_undo); tl.addWidget(self.b_redo)
         tl.addStretch()
         fl = QLabel(); fl.setPixmap(icons.pixmap("film", 16, MUTED)); tl.addWidget(fl)
+        self._editor_only += [self.b_undo, self.b_redo, fl]
         self.fmt = QComboBox(); self.fmt.setMinimumWidth(300)
         for k, p in PRESETS.items():
             self.fmt.addItem(p.label, k)
         self.fmt.currentIndexChanged.connect(self._project_settings)
         tl.addWidget(self.fmt)
+        self._editor_only.append(self.fmt)
         tl.addStretch()
         self.rec_pill = QPushButton(" REC 00:00"); self.rec_pill.setIcon(icons.icon("record", "#FFFFFF"))
         self.rec_pill.setStyleSheet("QPushButton{background:#E03131;border:none;border-radius:12px;padding:5px 12px;"
@@ -158,8 +161,9 @@ class MainWindow(QMainWindow, ToastHost):
         self.replay_pill.clicked.connect(self.save_replay); self.replay_pill.hide(); tl.addWidget(self.replay_pill)
         self.update_btn = text_button("Update available", "download", self._open_update)
         self.update_btn.setStyleSheet("color:#8CE99A;"); self.update_btn.hide(); tl.addWidget(self.update_btn)
-        tl.addWidget(text_button("Save", "save", lambda: self.save_project()))
-        tl.addWidget(text_button("Export", "export", self.export, "accent"))
+        b_save = text_button("Save", "save", lambda: self.save_project()); tl.addWidget(b_save)
+        b_exp = text_button("Export", "export", self.export, "accent"); tl.addWidget(b_exp)
+        self._editor_only += [b_save, b_exp]
         ml.addWidget(top)
 
         self.panel_stack = QStackedWidget()
@@ -174,10 +178,11 @@ class MainWindow(QMainWindow, ToastHost):
         self.badge = RecBadge()
         self._session_auto = False    # recording was started by the game watcher
         self._game_gone = 0
-        self.panels = {"record": RecordPanel(self), "library": LibraryPanel(self), "media": MediaPanel(self), "highlights": HighlightsPanel(self), "ai": AIPanel(self),
+        self.panels = {"record": RecordPanel(self), "media": MediaPanel(self), "highlights": HighlightsPanel(self), "ai": AIPanel(self),
                        "captions": CaptionsPanel(self), "audio": AudioPanel(self), "overlays": OverlaysPanel(self)}
         for k, _, _ in RAIL:
-            self.panel_stack.addWidget(self.panels[k])
+            if k in self.panels:
+                self.panel_stack.addWidget(self.panels[k])
         left = QWidget(); left.setObjectName("panel"); lv = QVBoxLayout(left); lv.setContentsMargins(0, 0, 0, 0)
         lv.addWidget(self.panel_stack)
 
@@ -233,11 +238,20 @@ class MainWindow(QMainWindow, ToastHost):
 
         vsplit = QSplitter(Qt.Vertical)
         vsplit.addWidget(topsplit); vsplit.addWidget(tlw); vsplit.setSizes([600, 340]); vsplit.setChildrenCollapsible(False)
-        ml.addWidget(vsplit, 1)
+        from .gallery import Gallery
+        self.gallery = Gallery(self)
+        self.modes = QStackedWidget(); self.modes.addWidget(self.gallery); self.modes.addWidget(vsplit)
+        ml.addWidget(self.modes, 1)
         rl.addWidget(main, 1)
         self.setCentralWidget(root)
         self.status = self.statusBar()
         self.show_panel("media")
+        QTimer.singleShot(0, lambda: (self.gallery.reload(), self.gallery.entries and self.show_panel("clips")))
+        from PySide6.QtWidgets import QAbstractItemView, QScrollArea
+        for v in self.findChildren(QAbstractItemView):          # smooth, per-pixel scrolling everywhere
+            v.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel); v.verticalScrollBar().setSingleStep(20)
+        for a in self.findChildren(QScrollArea):
+            a.verticalScrollBar().setSingleStep(20)
 
     def _menus(self):
         def add(menu, text, key, fn, ic=None):
@@ -377,9 +391,33 @@ class MainWindow(QMainWindow, ToastHost):
         self.inspector.set_clip(self.project.clips[i] if 0 <= i < len(self.project.clips) else None, i)
 
     def show_panel(self, key):
-        self.panel_stack.setCurrentWidget(self.panels[key]); self.rail_btns[key].setChecked(True)
-        if key == "library" and not self.panels["library"].tree.topLevelItemCount():
-            self.panels["library"].reload()
+        from .gallery import fade
+        self.rail_btns[key].setChecked(True)
+        if key == "clips":
+            self.set_mode("gallery"); return
+        self.set_mode("editor")
+        if self.panel_stack.currentWidget() is not self.panels[key]:
+            self.panel_stack.setCurrentWidget(self.panels[key])
+            fade(self.panels[key], 150)
+
+    def set_mode(self, mode):
+        from .gallery import fade
+        gal = mode == "gallery"
+        target = self.gallery if gal else self.modes.widget(1)
+        for w in self._editor_only:
+            w.setVisible(not gal)
+        if gal:
+            self.rail_btns["clips"].setChecked(True)
+            self.monitor.player.pause()
+            if not self.gallery.entries:
+                self.gallery.reload()
+        elif self.rail_btns["clips"].isChecked():
+            k = next((k for k, v in self.panels.items() if v is self.panel_stack.currentWidget()), "media")
+            self.rail_btns[k].setChecked(True)
+        if self.modes.currentWidget() is not target:
+            self.modes.setCurrentWidget(target)
+            if gal:
+                fade(self.gallery, 170)            # (editor page has live video: no effect on it)
 
     def _toggle_snap(self):
         self.timeline.canvas.snap = self.b_snap.isChecked()
@@ -494,7 +532,7 @@ class MainWindow(QMainWindow, ToastHost):
             self.tray.showMessage("Killcam", f"Saved {name}", QSystemTrayIcon.Information, 2500)
         self.panels["record"].refresh_recent()
         cfg = self.panels["record"].cfg
-        self.panels["library"].reload()
+        self.gallery.reload()
         is_session = not name.startswith("Replay") and engine.probe(path).duration > 30
         if is_session and cfg.auto_clip:
             game = self.recorder.rec_game.name if self.recorder and self.recorder.rec_game else ""
@@ -604,7 +642,7 @@ class MainWindow(QMainWindow, ToastHost):
         """Find best moments in a recording and save them as clips (background)."""
         from . import moments as M
         cfg = self.panels["record"].cfg
-        lib = panel or self.panels["library"]
+        lib = panel or self.gallery
         self.toast(f"Finding the best moments in {os.path.basename(path)}…", "ai", 3500)
 
         def job(w):
@@ -626,7 +664,7 @@ class MainWindow(QMainWindow, ToastHost):
                     os.remove(path)
                 except OSError:
                     pass
-            self.show_panel("library")
+            self.show_panel("clips")
         wk.done.connect(done)
         wk.failed.connect(lambda e: (lib.set_progress(None), self.toast(f"Moment scan failed: {e[:200]}", "error", 8000)))
         self.workers.append(wk); wk.start()
@@ -647,7 +685,7 @@ class MainWindow(QMainWindow, ToastHost):
         tag = {"x720": "Discord", "vert_blur": "Shorts"}.get(preset, "YouTube")
         out = os.path.splitext(path)[0] + f" ({tag}{' ' + str(target_mb) + 'MB' if target_mb else ''}).mp4"
         self.toast(f"Exporting for {label}…", "info", 2500)
-        lib = self.panels["library"]
+        lib = self.gallery
 
         def job(w):
             engine.run_export(p, out, lambda f, eta: w.progress.emit(f, ""), lambda: w.cancel)

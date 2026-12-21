@@ -17,6 +17,13 @@ Turn hours of Warzone, BO6 or any other gameplay into finished edits for TikTok,
 - **Best-moment clipping**: after a session Killcam reads the kill feed, medals and victory screens (DOUBLE/TRIPLE KILL, kill streaks, HEADSHOT, VICTORY/WINNER) plus gunfire audio, then saves each play as its own clip in `<session> - Highlights\`.
 - **Library**: sessions per game with their moments → Edit moments, Auto montage, Quick share (Discord <10 MB, Shorts 9:16, YouTube).
 
+## 🎞 Clips gallery (3.3)
+- Moments-style home screen: every highlight, session, replay and shared copy as a card, newest first.
+- Hover a card to scrub through it instantly; cards lift with smooth animations.
+- Filter by type and game, search, right-click for actions.
+- Viewer: play, instant lossless trim, Quick share, Edit in Killcam, show, delete.
+- Highlight clips are cut losslessly (no re-encode) — a 15 s 1440p120 clip saves in about a second.
+
 ## ⚡ Performance
 - Zero-copy GPU recording: Desktop Duplication → NVENC/AMF without copying frames through the CPU (auto-falls back).
 - Preview proxies: 1440p/4K, HEVC/AV1 and high-bitrate videos get a light 720p preview copy so playback and scrubbing are smooth. Exports always use the originals. Settings → Performance.

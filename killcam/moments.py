@@ -416,7 +416,17 @@ def analyze(path: str, use_text: bool = True, sensitivity: float = 1.0,
 
 # ---------------------------------------------------------------- clip export
 def export_clip(path: str, start: float, end: float, out: str, encoder: str = "auto") -> str:
-    """Accurate, fast cut of one moment (GPU re-encode when available)."""
+    """Save one moment as its own video. Killcam recordings have a keyframe every second, so the clip is
+    cut losslessly without re-encoding — instant, like Moments. Other videos get a fast GPU re-encode."""
+    try:
+        if _keyframe_interval(path) <= 1.25:
+            r = engine._run([engine.FFMPEG, "-y", "-v", "error", "-ss", f"{max(0, start):.3f}", "-i", path,
+                             "-t", f"{end - start:.3f}", "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
+                             "-avoid_negative_ts", "make_zero", "-map_metadata", "0", "-movflags", "+faststart", out])
+            if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 1000:
+                return out
+    except Exception:
+        pass
     enc = engine.choose_encoder("h264", True) if encoder == "auto" else encoder
     args = engine._video_codec_args(enc, 19)
     info = engine.probe(path)
