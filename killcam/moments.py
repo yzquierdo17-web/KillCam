@@ -95,6 +95,14 @@ TASK_COUNT = re.compile(r"\b\d+\s+(HEADSHOTS|KILLS|ELIMINATIONS|DOUBLE|TRIPLE|MU
 def is_menu_text(up: str) -> bool:
     if NOT_EVENT.search(up) or TASK_COUNT.search(up) or "/" in up:
         return True
+    # OCR often glues words together ("GET5HEADSHOTSWITHSHOTGUNS"): check the spaceless form too
+    compact = re.sub(r"[^A-Z0-9]", "", up)
+    if re.search(r"\d+(HEADSHOTS|KILLS|ELIMINATIONS|DOUBLE|TRIPLE|MULTI|LONGSHOTS|MEDALS|WINS)", compact):
+        return True
+    if any(w in compact for w in ("WITH", "USING", "CHALLENGE", "DAILY", "WEEKLY", "UNLOCK", "REWARD")):
+        return True
+    if len(re.sub(r"[^A-Z]", "", compact)) > 20:   # longer than any medal or banner
+        return True
     words = [w for w in up.split() if not w.startswith("+")]
     return len(words) > 4                           # medals/banners are 1-4 words
 
@@ -108,7 +116,10 @@ def classify(text: str) -> Optional[Event]:
         return Event(0, "death", up)
     if any(w in up for w in WIN) and not any(n in up for n in ("DEFEAT", "LOST")):
         return Event(0, "win", up)
+    compact = re.sub(r"[^A-Z]", "", up)
     for w, n in MULTI.items():
+        if f"{w}KILL" in compact:
+            return Event(0, "multi", up, n)
         if re.search(rf"\b{w}\b", up) and ("KILL" in up or w in ("ACE", "RAMPAGE", "KILLTACULAR", "KILLTROCITY",
                                                                  "PENTA", "QUADRA")):
             return Event(0, "multi", up, n)
