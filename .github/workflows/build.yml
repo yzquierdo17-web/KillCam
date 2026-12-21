@@ -1,0 +1,101 @@
+name: Build Killcam for Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller==6.*
+
+      - name: Download FFmpeg
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force bin | Out-Null
+          Invoke-WebRequest "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip ffmpeg_tmp
+          Get-ChildItem ffmpeg_tmp -Recurse -Include ffmpeg.exe, ffprobe.exe | Copy-Item -Destination bin
+          $lic = Get-ChildItem ffmpeg_tmp -Recurse -Include LICENSE* | Select-Object -First 1
+          if ($lic) { Copy-Item $lic.FullName bin\FFMPEG_LICENSE.txt } else { "FFmpeg is licensed under the GPL v3. Build from https://www.gyan.dev/ffmpeg/builds/" | Set-Content bin\FFMPEG_LICENSE.txt }
+          .\bin\ffmpeg.exe -version | Select-Object -First 1
+
+      - name: Version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") { $v = "${{ github.ref_name }}".TrimStart("v") }
+          else { $v = "2.0.${{ github.run_number }}" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Build Killcam.exe (PyInstaller)
+        run: >
+          pyinstaller --noconfirm --clean --windowed --name Killcam
+          --icon packaging/killcam.ico
+          --add-data "packaging/killcam.ico;packaging"
+          --add-binary "bin/ffmpeg.exe;bin" --add-binary "bin/ffprobe.exe;bin"
+          --add-data "bin/FFMPEG_LICENSE.txt;bin"
+          --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.QtWebEngineWidgets
+          --exclude-module PySide6.Qt3DCore --exclude-module PySide6.QtQuick3D
+          --exclude-module PySide6.QtCharts --exclude-module PySide6.QtDataVisualization
+          --exclude-module tkinter
+          run_killcam.py
+
+      - name: Self-test the built exe
+        shell: pwsh
+        run: |
+          $env:KILLCAM_SELFTEST_LOG = "$PWD\selftest.txt"
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $p = Start-Process dist\Killcam\Killcam.exe -ArgumentList "--selftest" -Wait -PassThru
+          if (Test-Path selftest.txt) { Get-Content selftest.txt }
+          if ($p.ExitCode -ne 0) { throw "Self-test failed (exit $($p.ExitCode))" }
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=${{ steps.ver.outputs.version }} packaging\installer.iss
+
+      - name: Portable zip
+        shell: pwsh
+        run: Compress-Archive dist\Killcam\* dist\Killcam-${{ steps.ver.outputs.version }}-portable.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Killcam-${{ steps.ver.outputs.version }}-windows
+          path: |
+            dist/KillcamSetup-*.exe
+            dist/Killcam-*-portable.zip
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('build-{0}', github.run_number) }}
+          name: Killcam ${{ steps.ver.outputs.version }}
+          prerelease: ${{ github.ref_type != 'tag' }}
+          body: |
+            **Install:** download `KillcamSetup-${{ steps.ver.outputs.version }}.exe` and run it.
+            **No install:** download the portable zip, unzip it and run `Killcam.exe`.
+            FFmpeg is included. Windows may show a SmartScreen warning because the app isn't code-signed. Click *More info → Run anyway*.
+          files: |
+            dist/KillcamSetup-*.exe
+            dist/Killcam-*-portable.zip

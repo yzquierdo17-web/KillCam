@@ -1,0 +1,710 @@
+"""Killcam editing engine (v2).
+
+GUI-free core built on FFmpeg, so it can be tested headlessly and mirrored
+by the Android port.
+
+  probe() / waveform() / thumbnail()   media analysis + caches
+  find_highlights()                    audio burst + gunfire band + optional motion scan
+  Clip / Project                       non-destructive edit model (JSON .killcam)
+  build_export() / run_export()        one FFmpeg graph: fit, zoom, color, text,
+                                       fades, speed, transitions, music ducking,
+                                       loudness normalisation, HW encoders
+  detect_encoders()                    which GPU/CPU encoders actually work here
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field, asdict, fields
+from functools import lru_cache
+from typing import Callable, Optional
+
+import numpy as np
+
+IS_WIN = platform.system() == "Windows"
+_NO_WINDOW = 0x08000000 if IS_WIN else 0
+
+
+def _find_tool(name: str) -> str:
+    """Prefer an FFmpeg bundled next to the app (bin/), then PATH."""
+    exe = name + (".exe" if IS_WIN else "")
+    roots = [os.path.dirname(os.path.abspath(sys.executable)),
+             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+             getattr(sys, "_MEIPASS", "")]
+    for r in roots:
+        for cand in (os.path.join(r, "bin", exe), os.path.join(r, exe)):
+            if r and os.path.isfile(cand):
+                return cand
+    return shutil.which(name) or name
+
+
+FFMPEG = os.environ.get("KILLCAM_FFMPEG") or _find_tool("ffmpeg")
+FFPROBE = os.environ.get("KILLCAM_FFPROBE") or _find_tool("ffprobe")
+
+
+def app_data_dir() -> str:
+    base = os.environ.get("APPDATA") if IS_WIN else os.path.expanduser("~/.local/share")
+    d = os.path.join(base or tempfile.gettempdir(), "Killcam")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+CACHE_DIR = os.path.join(app_data_dir(), "cache")
+os.makedirs(CACHE_DIR, exist_ok=True)
+
+
+def _run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, creationflags=_NO_WINDOW, **kw)
+
+
+# ======================================================================= presets
+@dataclass(frozen=True)
+class Preset:
+    key: str
+    label: str
+    width: int
+    height: int
+    fit: str                    # pad | blur | crop
+    max_seconds: Optional[float] = None
+
+
+PRESETS = {p.key: p for p in [
+    Preset("yt1080", "YouTube 1080p  ·  16:9", 1920, 1080, "pad"),
+    Preset("yt1440", "YouTube 1440p  ·  16:9", 2560, 1440, "pad"),
+    Preset("yt2160", "YouTube 4K  ·  16:9", 3840, 2160, "pad"),
+    Preset("vert_blur", "Shorts / TikTok / Reels  ·  9:16 blurred fill", 1080, 1920, "blur", 180),
+    Preset("vert_crop", "Shorts / TikTok / Reels  ·  9:16 center crop", 1080, 1920, "crop", 180),
+    Preset("square", "Square  ·  1:1", 1080, 1080, "blur"),
+    Preset("x720", "Twitter/X · Discord  ·  720p", 1280, 720, "pad"),
+]}
+
+COLOR_GRADES = {
+    "None": "",
+    "Vibrant": "eq=saturation=1.35:contrast=1.06",
+    "Punchy": "eq=saturation=1.2:contrast=1.15:gamma=0.95,unsharp=5:5:0.6",
+    "Cinematic": "curves=preset=medium_contrast,colorbalance=rs=-0.05:bs=0.06:rh=0.06:bh=-0.04,eq=saturation=0.9",
+    "Warm": "colorbalance=rs=0.08:gs=0.02:bs=-0.08:rm=0.05:bm=-0.05",
+    "Cool": "colorbalance=rs=-0.06:bs=0.08:bm=0.05",
+    "Night Vision": "hue=s=0,colorchannelmixer=.2:.5:.1:0:.3:.8:.2:0:.1:.3:.1:0,eq=contrast=1.2",
+    "Black & White": "hue=s=0,eq=contrast=1.1",
+    "Vintage": "curves=preset=vintage,vignette=PI/5",
+}
+
+TEXT_POSITIONS = {
+    "Top": ("(w-text_w)/2", "h*0.08"),
+    "Center": ("(w-text_w)/2", "(h-text_h)/2"),
+    "Lower third": ("w*0.06", "h*0.78-text_h"),
+    "Bottom": ("(w-text_w)/2", "h*0.88-text_h"),
+}
+TEXT_ANIMS = ["None", "Fade", "Pop", "Slide up"]
+
+FONTS = {   # display name -> candidate files (Windows first)
+    "Impact": ["impact.ttf"],
+    "Bahnschrift": ["bahnschrift.ttf"],
+    "Arial Black": ["ariblk.ttf"],
+    "Segoe UI Bold": ["segoeuib.ttf"],
+    "Arial Bold": ["arialbd.ttf"],
+}
+_FONT_DIRS = [r"C:\Windows\Fonts", os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Windows\Fonts"),
+              "/system/fonts", "/usr/share/fonts/truetype/dejavu", "/Library/Fonts"]
+_FALLBACKS = ["DejaVuSans-Bold.ttf", "Roboto-Bold.ttf", "Arial Bold.ttf"]
+
+
+def font_file(name: str) -> str:
+    for fn in FONTS.get(name, []) + FONTS["Arial Bold"] + _FALLBACKS:
+        for d in _FONT_DIRS:
+            p = os.path.join(d, fn)
+            if os.path.exists(p):
+                return p
+    return ""
+
+
+# ======================================================================= model
+@dataclass
+class TextStyle:
+    text: str = ""
+    font: str = "Impact"
+    size: float = 8.0               # % of the frame's short side
+    color: str = "#FFFFFF"
+    outline: str = "#000000"
+    box: bool = False               # translucent box behind text
+    position: str = "Bottom"
+    anim: str = "Pop"
+    start: float = 0.0              # seconds into the clip
+    duration: float = 0.0           # 0 = until end of clip
+
+
+@dataclass
+class Clip:
+    path: str
+    start: float
+    end: float
+    speed: float = 1.0
+    volume: float = 1.0             # 0..2
+    mute: bool = False
+    fade_in: float = 0.0
+    fade_out: float = 0.0
+    color: str = "None"
+    zoom: float = 1.0               # 1.0 .. 2.0 punch-in
+    zoom_x: float = 0.5             # punch-in centre (0..1)
+    zoom_y: float = 0.5
+    text: TextStyle = field(default_factory=TextStyle)
+    label: str = ""                 # e.g. "Gunfight" from highlight scan
+
+    @property
+    def length(self) -> float:
+        return max(0.0, (self.end - self.start) / self.speed)
+
+    def split(self, at: float) -> tuple["Clip", "Clip"]:
+        if not (self.start < at < self.end):
+            raise ValueError("split point must be inside the clip")
+        a, b = copy.deepcopy(self), copy.deepcopy(self)
+        a.end, a.fade_out = at, 0.0
+        b.start, b.fade_in, b.text = at, 0.0, TextStyle()
+        return a, b
+
+
+@dataclass
+class Project:
+    clips: list[Clip] = field(default_factory=list)
+    transition: str = "fade"
+    transition_dur: float = 0.35
+    preset: str = "yt1080"
+    fps: int = 60
+    music_path: str = ""
+    music_volume: float = 0.35
+    music_duck: bool = True         # lower music while the game is loud
+    loudness: bool = True           # normalise to -14 LUFS (YouTube/TikTok target)
+    encoder: str = "libx264"
+    quality: int = 20               # CRF/CQ-style: lower = better
+    version: int = 2
+
+    def transition_length(self) -> float:
+        if self.transition == "None" or len(self.clips) < 2:
+            return 0.0
+        return min(self.transition_dur, min(c.length for c in self.clips) * 0.45)
+
+    def total_length(self) -> float:
+        T = self.transition_length()
+        return max(0.0, sum(c.length for c in self.clips) - T * max(0, len(self.clips) - 1))
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Project":
+        d = dict(d)
+        clips = []
+        for c in d.pop("clips", []):
+            c = dict(c)
+            t = c.pop("text", {})
+            if isinstance(t, str):              # v1 project: text was a plain string
+                t = {"text": t, "position": c.pop("text_pos", "bottom").capitalize()}
+            c.pop("text_pos", None)
+            known = {f.name for f in fields(Clip)}
+            clip = Clip(**{k: v for k, v in c.items() if k in known})
+            clip.text = TextStyle(**{k: v for k, v in t.items() if k in {f.name for f in fields(TextStyle)}})
+            clips.append(clip)
+        known = {f.name for f in fields(cls)}
+        p = cls(**{k: v for k, v in d.items() if k in known})
+        if p.preset not in PRESETS:     # v1 keys
+            p.preset = {"youtube1080": "yt1080", "youtube1440": "yt1440", "shorts_blur": "vert_blur",
+                        "shorts_crop": "vert_crop"}.get(p.preset, "yt1080")
+        if p.transition == "none":
+            p.transition = "None"
+        p.clips = clips
+        return p
+
+    def save(self, path: str) -> None:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.to_dict(), f, indent=2)
+        os.replace(tmp, path)
+
+    @classmethod
+    def load(cls, path: str) -> "Project":
+        with open(path, encoding="utf-8") as f:
+            return cls.from_dict(json.load(f))
+
+
+# ======================================================================= analysis
+@dataclass
+class MediaInfo:
+    duration: float
+    width: int
+    height: int
+    fps: float
+    has_audio: bool
+    vcodec: str = ""
+    size_mb: float = 0.0
+
+
+@lru_cache(maxsize=256)
+def probe(path: str) -> MediaInfo:
+    r = _run([FFPROBE, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path])
+    if r.returncode != 0:
+        raise RuntimeError(f"Can't read video: {r.stderr.decode(errors='ignore').strip()}")
+    d = json.loads(r.stdout)
+    v = next((s for s in d["streams"] if s["codec_type"] == "video"), None)
+    if v is None:
+        raise RuntimeError("File has no video stream")
+    num, den = (v.get("avg_frame_rate") or "30/1").split("/")
+    fps = float(num) / float(den) if float(den) else 30.0
+    return MediaInfo(
+        duration=float(d["format"].get("duration") or v.get("duration") or 0),
+        width=int(v["width"]), height=int(v["height"]), fps=round(fps, 2),
+        has_audio=any(s["codec_type"] == "audio" for s in d["streams"]),
+        vcodec=v.get("codec_name", ""), size_mb=float(d["format"].get("size", 0)) / 1e6)
+
+
+def _cache_key(path: str, *extra) -> str:
+    st = os.stat(path)
+    raw = f"{os.path.abspath(path)}|{st.st_size}|{st.st_mtime}|{extra}"
+    return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+
+def _decode_audio(path: str, sr: int) -> np.ndarray:
+    r = _run([FFMPEG, "-v", "error", "-i", path, "-vn", "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"])
+    return np.frombuffer(r.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def waveform(path: str, per_second: int = 50) -> np.ndarray:
+    """Peak envelope (0..1) at `per_second` points per second, cached on disk."""
+    if not probe(path).has_audio:
+        return np.zeros(int(probe(path).duration * per_second) + 1, dtype=np.float32)
+    f = os.path.join(CACHE_DIR, f"wf_{_cache_key(path, per_second)}.npy")
+    if os.path.exists(f):
+        return np.load(f)
+    sr = 8000
+    pcm = np.abs(_decode_audio(path, sr))
+    hop = sr // per_second
+    n = pcm.size // hop
+    peaks = pcm[: n * hop].reshape(n, hop).max(axis=1) if n else np.zeros(1, np.float32)
+    peaks = np.sqrt(peaks).astype(np.float32)        # perceptual-ish scaling
+    np.save(f, peaks)
+    return peaks
+
+
+def thumbnail(path: str, t: float, width: int = 240) -> str:
+    """Cached JPEG thumbnail at time t (rounded to 0.5 s)."""
+    t = round(t * 2) / 2
+    f = os.path.join(CACHE_DIR, f"th_{_cache_key(path, t, width)}.jpg")
+    if not os.path.exists(f):
+        _run([FFMPEG, "-y", "-v", "error", "-ss", f"{t:.2f}", "-i", path, "-frames:v", "1",
+              "-vf", f"scale={width}:-2", "-q:v", "4", f])
+    return f
+
+
+# ======================================================================= highlights
+@dataclass
+class Highlight:
+    time: float
+    start: float
+    end: float
+    score: float           # 0..1
+    label: str             # Gunfight / Explosion / Action / Callout
+
+
+def _moving(x: np.ndarray, n: int) -> np.ndarray:
+    n = max(1, min(n, len(x)))
+    if n == 1:
+        return x.astype(np.float32)
+    pad = np.pad(x, (n // 2, n - 1 - n // 2), mode="edge")     # no fake edges at start/end
+    return np.convolve(pad, np.ones(n) / n, mode="valid").astype(np.float32)
+
+
+def _motion_curve(path: str, rate: int = 10) -> Optional[np.ndarray]:
+    """Frame-difference energy at `rate` per second (low-res decode)."""
+    w, h = 64, 36
+    r = _run([FFMPEG, "-v", "error", "-hwaccel", "auto", "-i", path, "-an",
+              "-vf", f"fps={rate},scale={w}:{h},format=gray", "-f", "rawvideo", "-"])
+    raw = np.frombuffer(r.stdout, dtype=np.uint8)
+    n = raw.size // (w * h)
+    if n < 3:
+        return None
+    frames = raw[: n * w * h].reshape(n, h, w).astype(np.int16)
+    diff = np.abs(np.diff(frames, axis=0)).mean(axis=(1, 2))
+    return np.concatenate([[0], diff]).astype(np.float32)
+
+
+def find_highlights(path: str, max_count: int = 10, before: float = 4.0, after: float = 2.5,
+                    min_gap: float = 8.0, sensitivity: float = 1.0, use_motion: bool = False,
+                    on_progress: Optional[Callable[[float], None]] = None) -> list[Highlight]:
+    """Score every 100 ms of the recording and return the best moments.
+
+    Signals (each normalised against a rolling ~30 s background so quiet and
+    loud games both work):
+      * broadband loudness bursts  - fights, explosions, hype callouts
+      * 1.5-4 kHz transient energy - gunfire and hitmarker/kill sounds
+      * frame motion (optional)    - flicks, explosions, scene chaos
+    """
+    info = probe(path)
+    if not info.has_audio and not use_motion:
+        return []
+    rate = 10
+    n_win = int(info.duration * rate)
+    score = np.zeros(max(n_win, 1), dtype=np.float32)
+    gun = np.zeros_like(score)
+    loud = np.zeros_like(score)
+
+    if info.has_audio:
+        sr = 16000
+        pcm = _decode_audio(path, sr)
+        if on_progress:
+            on_progress(0.35)
+        hop = sr // rate
+        n = min(pcm.size // hop, n_win) or pcm.size // hop
+        frames = pcm[: n * hop].reshape(n, hop)
+        rms_db = 20 * np.log10(np.sqrt((frames ** 2).mean(axis=1) + 1e-10))
+
+        spec = np.abs(np.fft.rfft(frames * np.hanning(hop), axis=1))
+        freqs = np.fft.rfftfreq(hop, 1 / sr)
+        band = spec[:, (freqs > 1500) & (freqs < 4000)].sum(axis=1) + 1e-6
+        band_db = 20 * np.log10(band)
+        onset = np.clip(np.diff(band_db, prepend=band_db[0]), 0, None)   # sharp attacks
+
+        def rel(x, short=5, bg=300):
+            return np.clip(_moving(x, short) - _moving(x, bg), 0, None)
+
+        loud_s = _moving(rel(rms_db), 20)
+        gun_s = _moving(rel(band_db) + 0.5 * _moving(onset, 3), 20)
+        m = min(len(score), len(loud_s))
+        loud[:m] = loud_s[:m]
+        gun[:m] = gun_s[:m]
+
+        def z(x):
+            s = x.std()
+            return (x - x.mean()) / s if s > 1e-6 else x * 0
+
+        score[:m] = 0.55 * z(loud[:m]) + 0.45 * z(gun[:m])
+
+    if use_motion:
+        mc = _motion_curve(path, rate)
+        if on_progress:
+            on_progress(0.8)
+        if mc is not None:
+            m = min(len(score), len(mc))
+            mz = _moving(np.clip(mc - _moving(mc, 300), 0, None), 15)[:m]
+            if mz.std() > 1e-6:
+                score[:m] += 0.4 * (mz - mz.mean()) / mz.std()
+
+    thresh = score.mean() + score.std() * (1.0 / max(sensitivity, 0.1))
+    order = np.argsort(score)[::-1]
+    picked: list[int] = []
+    gap = int(min_gap * rate)
+    for i in order:
+        if score[i] < thresh or len(picked) >= max_count:
+            break
+        if all(abs(i - p) >= gap for p in picked):
+            picked.append(int(i))
+    if not picked:
+        return []
+
+    top = max(score[picked].max(), 1e-6)
+    gmax, lmax = max(gun.max(), 1e-6), max(loud.max(), 1e-6)
+    out = []
+    for i in sorted(picked):
+        t = i / rate
+        g, l = gun[i] / gmax, loud[i] / lmax
+        if g > 0.55 and g >= l * 0.8:
+            label = "Gunfight"
+        elif l > 0.75:
+            label = "Explosion"
+        elif l > 0.4:
+            label = "Callout"
+        else:
+            label = "Action"
+        out.append(Highlight(t, max(0.0, t - before), min(info.duration, t + after),
+                             float(np.clip(score[i] / top, 0, 1)), label))
+    if on_progress:
+        on_progress(1.0)
+    return out
+
+
+# ======================================================================= encoders
+ENCODERS = {   # key: (label, codec args builder)
+    "libx264": "H.264  ·  CPU (best compatibility)",
+    "libx265": "H.265/HEVC  ·  CPU (smaller files)",
+    "h264_nvenc": "H.264  ·  NVIDIA GPU",
+    "hevc_nvenc": "H.265  ·  NVIDIA GPU",
+    "h264_amf": "H.264  ·  AMD GPU",
+    "hevc_amf": "H.265  ·  AMD GPU",
+    "h264_qsv": "H.264  ·  Intel Quick Sync",
+    "hevc_qsv": "H.265  ·  Intel Quick Sync",
+}
+
+
+@lru_cache(maxsize=1)
+def detect_encoders() -> list[str]:
+    """Encoders that are compiled in AND actually initialise on this machine."""
+    r = _run([FFMPEG, "-hide_banner", "-encoders"])
+    listed = r.stdout.decode(errors="ignore")
+    ok = []
+    for enc in ENCODERS:
+        if f" {enc} " not in listed:
+            continue
+        if enc.startswith("lib"):
+            ok.append(enc)
+            continue
+        t = _run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "color=s=256x256:d=0.1", "-frames:v", "2",
+                  "-c:v", enc, "-f", "null", "-"], timeout=20)
+        if t.returncode == 0:
+            ok.append(enc)
+    return ok
+
+
+def _video_codec_args(enc: str, q: int) -> list[str]:
+    if enc == "libx264":
+        return ["-c:v", "libx264", "-preset", "medium", "-crf", str(q), "-profile:v", "high"]
+    if enc == "libx265":
+        return ["-c:v", "libx265", "-preset", "medium", "-crf", str(q + 2), "-tag:v", "hvc1"]
+    if enc.endswith("nvenc"):
+        a = ["-c:v", enc, "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", str(q + 1), "-b:v", "0"]
+        return a + (["-tag:v", "hvc1"] if enc.startswith("hevc") else [])
+    if enc.endswith("amf"):
+        return ["-c:v", enc, "-quality", "quality", "-rc", "cqp", "-qp_i", str(q), "-qp_p", str(q + 2)]
+    if enc.endswith("qsv"):
+        return ["-c:v", enc, "-preset", "slower", "-global_quality", str(q + 2)]
+    return ["-c:v", "libx264", "-crf", str(q)]
+
+
+# ======================================================================= export
+def _esc_path(p: str) -> str:
+    p = os.path.abspath(p).replace("\\", "/")
+    return p.replace(":", r"\:").replace("'", r"\'")
+
+
+def _strip_emoji(s: str) -> str:
+    return "".join(ch for ch in s if ord(ch) <= 0xFFFF and not 0xFE00 <= ord(ch) <= 0xFE0F
+                   and not 0x2600 <= ord(ch) <= 0x27BF and not 0xD800 <= ord(ch) <= 0xDFFF).strip()
+
+
+def _hex(c: str, alpha: float = 1.0) -> str:
+    c = c.lstrip("#")
+    return f"0x{c[:6].upper()}@{alpha:.2f}"
+
+
+def _atempo_chain(speed: float) -> str:
+    parts, s = [], speed
+    while s > 2.0:
+        parts.append("atempo=2.0"); s /= 2.0
+    while s < 0.5:
+        parts.append("atempo=0.5"); s /= 0.5
+    parts.append(f"atempo={s:.4f}")
+    return ",".join(parts)
+
+
+def _text_filter(ts: TextStyle, clip_len: float, W: int, H: int, textfile: str) -> str:
+    size = max(10, int(min(W, H) * ts.size / 100))
+    x, y = TEXT_POSITIONS.get(ts.position, TEXT_POSITIONS["Bottom"])
+    t0 = max(0.0, ts.start)
+    t1 = clip_len if ts.duration <= 0 else min(clip_len, t0 + ts.duration)
+    rt = f"(t-{t0:.3f})"           # time since text appeared
+    fs: str = str(size)
+    alpha = "1"
+    if ts.anim == "Fade":
+        alpha = f"min(1,{rt}/0.3)*min(1,({t1:.3f}-t)/0.3)"
+    elif ts.anim == "Pop":
+        fs = f"'{size}*if(lt({rt},0.12),0.4+{rt}/0.12*0.75,if(lt({rt},0.22),1.15-({rt}-0.12)/0.1*0.15,1))'"
+        alpha = f"min(1,{rt}/0.08)*min(1,({t1:.3f}-t)/0.2)"
+    elif ts.anim == "Slide up":
+        y = f"({y})+h*0.06*max(0,1-{rt}/0.35)"
+        alpha = f"min(1,{rt}/0.25)*min(1,({t1:.3f}-t)/0.25)"
+    font = font_file(ts.font)
+    parts = [f"drawtext=textfile='{_esc_path(textfile)}'", f"fontsize={fs}",
+             f"fontcolor={_hex(ts.color)}", f"borderw={max(2, size // 12)}",
+             f"bordercolor={_hex(ts.outline, 0.9)}", "shadowx=4", "shadowy=4",
+             "shadowcolor=black@0.45", f"x='{x}'", f"y='{y}'",
+             f"alpha='max(0,{alpha})'", f"enable='between(t,{t0:.3f},{t1:.3f})'"]
+    if font:
+        parts.insert(1, f"fontfile='{_esc_path(font)}'")
+    if ts.box:
+        parts += ["box=1", "boxcolor=black@0.55", f"boxborderw={size // 3}"]
+    return ":".join(parts)
+
+
+@dataclass
+class ExportPlan:
+    cmd: list[str]
+    duration: float
+    tempdir: str
+
+
+def build_export(project: Project, out_path: str) -> ExportPlan:
+    if not project.clips:
+        raise ValueError("The timeline is empty")
+    pre = PRESETS[project.preset]
+    W, H, FPS = pre.width, pre.height, project.fps
+    tmp = tempfile.mkdtemp(prefix="killcam_")
+    n = len(project.clips)
+    T = project.transition_length()
+    use_xf = T > 0
+
+    cmd = [FFMPEG, "-y", "-hide_banner", "-nostdin"]
+    graph: list[str] = []
+    for c in project.clips:
+        cmd += ["-ss", f"{c.start:.3f}", "-t", f"{c.end - c.start:.3f}", "-i", c.path]
+
+    for i, c in enumerate(project.clips):
+        info = probe(c.path)
+        L = c.length
+        v = f"[{i}:v]setpts=(PTS-STARTPTS)/{c.speed:.4f},fps={FPS}"
+        if c.zoom > 1.001:
+            z = min(c.zoom, 3.0)
+            v += (f",crop=iw/{z:.3f}:ih/{z:.3f}:"
+                  f"(iw-iw/{z:.3f})*{c.zoom_x:.3f}:(ih-ih/{z:.3f})*{c.zoom_y:.3f}")
+        if COLOR_GRADES.get(c.color):
+            v += "," + COLOR_GRADES[c.color]
+        if pre.fit == "pad":
+            graph.append(v + f",scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos,"
+                             f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[base{i}]")
+        elif pre.fit == "crop":
+            graph.append(v + f",scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,"
+                             f"crop={W}:{H},setsar=1[base{i}]")
+        else:   # blurred fill, blur at quarter size for speed
+            graph.append(v + f",split[s{i}a][s{i}b]")
+            graph.append(f"[s{i}a]scale={W//4}:{H//4}:force_original_aspect_ratio=increase,"
+                         f"crop={W//4}:{H//4},boxblur=10:2,eq=brightness=-0.1:saturation=1.2,"
+                         f"scale={W}:{H}[bg{i}]")
+            graph.append(f"[s{i}b]scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos[fg{i}]")
+            graph.append(f"[bg{i}][fg{i}]overlay=(W-w)/2:(H-h)/2,setsar=1[base{i}]")
+
+        chain = []
+        txt = _strip_emoji(c.text.text)
+        if txt:
+            tf = os.path.join(tmp, f"text{i}.txt")
+            with open(tf, "w", encoding="utf-8") as f:
+                f.write(txt)
+            chain.append(_text_filter(c.text, L, W, H, tf))
+        if c.fade_in > 0:
+            chain.append(f"fade=t=in:st=0:d={min(c.fade_in, L / 2):.3f}")
+        if c.fade_out > 0:
+            d = min(c.fade_out, L / 2)
+            chain.append(f"fade=t=out:st={L - d:.3f}:d={d:.3f}")
+        chain.append("format=yuv420p")
+        graph.append(f"[base{i}]" + ",".join(chain) + f"[v{i}]")
+
+        if info.has_audio and not c.mute:
+            a = f"[{i}:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo"
+            if abs(c.speed - 1.0) > 1e-3:
+                a += "," + _atempo_chain(c.speed)
+            if abs(c.volume - 1.0) > 1e-3:
+                a += f",volume={c.volume:.3f}"
+            if c.fade_in > 0:
+                a += f",afade=t=in:st=0:d={min(c.fade_in, L / 2):.3f}"
+            if c.fade_out > 0:
+                d = min(c.fade_out, L / 2)
+                a += f",afade=t=out:st={L - d:.3f}:d={d:.3f}"
+        else:
+            a = f"anullsrc=r=48000:cl=stereo,atrim=0:{L:.3f}"
+        graph.append(a + f",apad=whole_dur={L:.3f},atrim=0:{L:.3f},asetpts=PTS-STARTPTS[a{i}]")
+
+    if use_xf:
+        vprev, aprev, offset = "v0", "a0", 0.0
+        tr = project.transition.lower()
+        for i in range(1, n):
+            offset += project.clips[i - 1].length - T
+            vo, ao = (f"vx{i}", f"ax{i}") if i < n - 1 else ("vcat", "game")
+            graph.append(f"[{vprev}][v{i}]xfade=transition={tr}:duration={T:.3f}:offset={offset:.3f}[{vo}]")
+            graph.append(f"[{aprev}][a{i}]acrossfade=d={T:.3f}[{ao}]")
+            vprev, aprev = vo, ao
+    else:
+        ins = "".join(f"[v{i}][a{i}]" for i in range(n))
+        graph.append(f"{ins}concat=n={n}:v=1:a=1[vcat][game]")
+    total = project.total_length()
+
+    graph.append("[vcat]null[vout]")
+
+    if project.music_path:
+        cmd += ["-stream_loop", "-1", "-i", project.music_path]
+        mus = (f"[{n}:a]aresample=48000,aformat=channel_layouts=stereo,"
+               f"volume={project.music_volume:.2f},atrim=0:{total:.3f},"
+               f"afade=t=in:d=0.5,afade=t=out:st={max(0, total - 2.5):.3f}:d=2.5")
+        if project.music_duck:
+            graph.append("[game]asplit[g1][gsc]")
+            graph.append(mus + "[mraw]")
+            graph.append("[mraw][gsc]sidechaincompress=threshold=0.04:ratio=6:attack=15:release=400[mus]")
+            graph.append("[g1][mus]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[amix]")
+        else:
+            graph.append(mus + "[mus]")
+            graph.append("[game][mus]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[amix]")
+    else:
+        graph.append("[game]anull[amix]")
+
+    if project.loudness:
+        graph.append("[amix]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[aout]")
+    else:
+        graph.append("[amix]alimiter=limit=0.95[aout]")
+
+    script = os.path.join(tmp, "graph.txt")
+    with open(script, "w", encoding="utf-8") as f:
+        f.write(";\n".join(graph))
+
+    cmd += ["-filter_complex_script", script, "-map", "[vout]", "-map", "[aout]",
+            *_video_codec_args(project.encoder, project.quality),
+            "-pix_fmt", "yuv420p", "-r", str(FPS), "-g", str(FPS * 2),
+            "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-movflags", "+faststart",
+            "-t", f"{total:.3f}", "-progress", "pipe:1", "-nostats", out_path]
+    return ExportPlan(cmd, total, tmp)
+
+
+def run_export(project: Project, out_path: str,
+               on_progress: Optional[Callable[[float, float], None]] = None,
+               should_cancel: Optional[Callable[[], bool]] = None) -> None:
+    """on_progress(fraction, eta_seconds)."""
+    plan = build_export(project, out_path)
+    t_start = time.time()
+    try:
+        proc = subprocess.Popen(plan.cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, creationflags=_NO_WINDOW)
+        err: list[str] = []
+        th = threading.Thread(target=lambda: err.extend(proc.stderr), daemon=True)
+        th.start()
+        for line in proc.stdout:
+            if should_cancel and should_cancel():
+                proc.kill(); proc.wait()
+                try:
+                    os.remove(out_path)
+                except OSError:
+                    pass
+                raise RuntimeError("Export cancelled")
+            if line.startswith("out_time_us=") and on_progress and plan.duration > 0:
+                try:
+                    frac = min(1.0, int(line.split("=")[1]) / 1e6 / plan.duration)
+                except ValueError:
+                    continue
+                el = time.time() - t_start
+                eta = el / frac - el if frac > 0.02 else -1
+                on_progress(frac, eta)
+        proc.wait(); th.join(timeout=2)
+        if proc.returncode != 0:
+            raise RuntimeError("FFmpeg failed:\n" + "".join(err[-25:]))
+        if on_progress:
+            on_progress(1.0, 0)
+    finally:
+        shutil.rmtree(plan.tempdir, ignore_errors=True)
+
+
+def export_clips_separately(project: Project, folder: str, base: str = "highlight",
+                            on_progress: Optional[Callable[[float, float], None]] = None,
+                            should_cancel: Optional[Callable[[], bool]] = None) -> list[str]:
+    """Export every timeline clip as its own video (one per highlight)."""
+    outs, n = [], len(project.clips)
+    for i, c in enumerate(project.clips):
+        single = copy.deepcopy(project)
+        single.clips = [copy.deepcopy(c)]
+        out = os.path.join(folder, f"{base}_{i + 1:02d}{'_' + c.label.lower() if c.label else ''}.mp4")
+        run_export(single, out,
+                   (lambda f, e, i=i: on_progress((i + f) / n, -1)) if on_progress else None,
+                   should_cancel)
+        outs.append(out)
+    return outs
