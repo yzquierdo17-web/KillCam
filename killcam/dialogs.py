@@ -1,0 +1,249 @@
+"""Export, Settings and Start dialogs."""
+from __future__ import annotations
+
+import copy
+import os
+
+from PySide6.QtCore import Qt, QSize
+from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QFormLayout,
+                               QRadioButton, QComboBox, QCheckBox, QProgressBar, QMessageBox, QFileDialog, QListWidget,
+                               QListWidgetItem, QWidget)
+
+from . import engine, ai, captions, icons
+from .engine import PRESETS, ENCODERS
+from .theme import fmt_short, ACCENT, MUTED
+from .widgets import Worker, muted, section, text_button
+
+QUALITY = [("Maximum", 16), ("High", 19), ("Balanced", 22), ("Small file", 26)]
+
+
+class ExportDialog(QDialog):
+    def __init__(self, project, parent=None, last_dir=""):
+        super().__init__(parent)
+        self.setWindowTitle("Export"); self.setMinimumWidth(580)
+        self.project = project
+        self.worker = None
+        self.out_path = ""
+        lay = QVBoxLayout(self); lay.setContentsMargins(22, 20, 22, 20); lay.setSpacing(12)
+        h = QLabel("Export video"); h.setStyleSheet("font-size:16pt; font-weight:800;"); lay.addWidget(h)
+        self.summary = muted(""); lay.addWidget(self.summary)
+        f = QFormLayout(); f.setVerticalSpacing(10)
+        self.path = QLineEdit(os.path.join(last_dir or os.path.expanduser("~/Videos"), "killcam_edit.mp4"))
+        pr = QHBoxLayout(); pr.addWidget(self.path, 1); pr.addWidget(text_button("Browse…", "folder", self._browse))
+        f.addRow("Save to", pr)
+        self.single = QRadioButton("Full edit as one video"); self.single.setChecked(True)
+        self.each = QRadioButton("Each clip as its own video (a batch of Shorts)")
+        mv = QVBoxLayout(); mv.addWidget(self.single); mv.addWidget(self.each); f.addRow("Output", mv)
+        self.preset = QComboBox()
+        for k, p in PRESETS.items():
+            self.preset.addItem(p.label, k)
+        self.preset.setCurrentIndex(self.preset.findData(project.preset))
+        self.fps = QComboBox(); self.fps.addItems(["30", "60", "120"]); self.fps.setCurrentText(str(project.fps))
+        self.enc = QComboBox(); self.enc.addItem("Detecting hardware encoders…", project.encoder); self.enc.setEnabled(False)
+        self.qual = QComboBox()
+        for lab, q in QUALITY:
+            self.qual.addItem(lab, q)
+        self.qual.setCurrentIndex(min(range(len(QUALITY)), key=lambda i: abs(QUALITY[i][1] - project.quality)))
+        f.addRow("Format", self.preset); f.addRow("Frame rate", self.fps); f.addRow("Encoder", self.enc); f.addRow("Quality", self.qual)
+        self.loud = QCheckBox("Normalize loudness to −14 LUFS"); self.loud.setChecked(project.loudness)
+        f.addRow("Audio", self.loud)
+        lay.addLayout(f)
+        extras = []
+        if project.music_path:
+            extras.append(f"♪ {os.path.basename(project.music_path)}" + (" · beat pulse" if project.beat_pulse else ""))
+        if project.captions.enabled and project.transcripts:
+            extras.append(f"captions ({project.captions.style})")
+        if project.overlays:
+            extras.append(f"{len(project.overlays)} overlay(s)")
+        lay.addWidget(muted("Includes: " + (", ".join(extras) if extras else "video + game audio")))
+        self.bar = QProgressBar(); self.bar.setRange(0, 1000); self.bar.setVisible(False); lay.addWidget(self.bar)
+        self.status = muted(""); lay.addWidget(self.status)
+        br = QHBoxLayout(); br.addStretch()
+        self.reveal = text_button("Show in folder", "folder", lambda: self.parent().reveal(self.out_path)); self.reveal.setVisible(False)
+        self.close_btn = QPushButton("Close"); self.close_btn.clicked.connect(self._close)
+        self.go = text_button("Export", "export", self._start, "accent")
+        br.addWidget(self.reveal); br.addWidget(self.close_btn); br.addWidget(self.go)
+        lay.addLayout(br)
+        self.preset.currentIndexChanged.connect(self._summary); self._summary()
+        self._det = Worker(lambda w: engine.detect_encoders()); self._det.done.connect(self._encoders); self._det.start()
+
+    def _encoders(self, encs):
+        self.enc.clear()
+        for e in encs:
+            self.enc.addItem(ENCODERS[e], e)
+        gpu = next((e for e in encs if not e.startswith("lib") and e.startswith("h264")), None)
+        want = self.project.encoder if self.project.encoder in encs else (gpu or "libx264")
+        self.enc.setCurrentIndex(max(0, self.enc.findData(want))); self.enc.setEnabled(True)
+
+    def _summary(self):
+        p = PRESETS[self.preset.currentData()]
+        self.summary.setText(f"{len(self.project.clips)} clips  ·  {fmt_short(self.project.total_length())}  ·  {p.width}×{p.height}")
+
+    def _browse(self):
+        p, _ = QFileDialog.getSaveFileName(self, "Export to", self.path.text(), "MP4 video (*.mp4)")
+        if p:
+            self.path.setText(p if p.lower().endswith(".mp4") else p + ".mp4")
+
+    def apply(self):
+        p = self.project
+        p.preset = self.preset.currentData(); p.fps = int(self.fps.currentText())
+        p.encoder = self.enc.currentData() or "libx264"; p.quality = self.qual.currentData(); p.loudness = self.loud.isChecked()
+
+    def _start(self):
+        self.apply()
+        pre = PRESETS[self.project.preset]
+        if pre.max_seconds and self.single.isChecked() and self.project.total_length() > pre.max_seconds:
+            if QMessageBox.question(self, "Killcam", f"This edit is {fmt_short(self.project.total_length())} — Shorts/TikTok/"
+                                    f"Reels usually cap at {int(pre.max_seconds)} s. Export anyway?") != QMessageBox.Yes:
+                return
+        out = self.path.text().strip()
+        if not out:
+            return
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        snap = copy.deepcopy(self.project)
+        each = self.each.isChecked()
+        self.out_path = os.path.dirname(os.path.abspath(out)) if each else out
+
+        def job(w):
+            prog = lambda f, eta: w.progress.emit(f, str(eta))
+            if each:
+                return engine.export_clips_separately(snap, os.path.dirname(os.path.abspath(out)),
+                                                      os.path.splitext(os.path.basename(out))[0], prog, lambda: w.cancel)
+            engine.run_export(snap, out, prog, lambda: w.cancel)
+            return [out]
+        self.worker = Worker(job)
+        self.worker.progress.connect(self._progress); self.worker.done.connect(self._done); self.worker.failed.connect(self._failed)
+        self.go.setEnabled(False); self.close_btn.setText("Cancel"); self.reveal.setVisible(False)
+        self.bar.setVisible(True); self.bar.setValue(0); self.status.setText("Starting…")
+        self.worker.start()
+
+    def _progress(self, f, eta):
+        self.bar.setValue(int(f * 1000))
+        eta = float(eta)
+        e = f"  ·  about {int(eta // 60)}m {int(eta % 60)}s left" if eta > 0 else ""
+        self.status.setText(f"Rendering {f * 100:.0f}%{e}")
+
+    def _done(self, outs):
+        self.worker = None
+        self.bar.setValue(1000); self.go.setEnabled(True); self.close_btn.setText("Close")
+        self.status.setText(f"✓ Done — {len(outs)} files exported" if len(outs) > 1 else f"✓ Done — {outs[0]}")
+        self.reveal.setVisible(True)
+        if self.parent():
+            self.parent().toast("Export finished", "ok")
+
+    def _failed(self, msg):
+        self.worker = None
+        self.go.setEnabled(True); self.close_btn.setText("Close"); self.bar.setVisible(False)
+        cancelled = "cancelled" in msg.lower()
+        self.status.setText("Cancelled." if cancelled else "Export failed.")
+        if not cancelled:
+            QMessageBox.warning(self, "Killcam", msg[-2000:])
+
+    def _close(self):
+        if self.worker:
+            self.worker.cancel = True
+        else:
+            self.apply(); self.accept()
+
+    def closeEvent(self, e):
+        if self.worker:
+            self.worker.cancel = True; self.worker.wait(3000)
+        self.apply(); super().closeEvent(e)
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, settings: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Settings"); self.setMinimumWidth(560)
+        self.settings = settings
+        lay = QVBoxLayout(self); lay.setContentsMargins(22, 20, 22, 20); lay.setSpacing(12)
+        h = QLabel("Settings"); h.setStyleSheet("font-size:16pt; font-weight:800;"); lay.addWidget(h)
+        lay.addWidget(section("Claude AI assistant"))
+        lay.addWidget(muted("Get a key at console.anthropic.com → API Keys. Usage is billed by Anthropic; "
+                            "a typical edit request costs a few cents. The key is stored only on this PC."))
+        f = QFormLayout(); f.setVerticalSpacing(10)
+        self.key = QLineEdit(settings.get("api_key", "")); self.key.setEchoMode(QLineEdit.Password)
+        self.key.setPlaceholderText("sk-ant-…")
+        show = QPushButton("Show"); show.setCheckable(True)
+        show.toggled.connect(lambda v: self.key.setEchoMode(QLineEdit.Normal if v else QLineEdit.Password))
+        kr = QHBoxLayout(); kr.addWidget(self.key, 1); kr.addWidget(show)
+        f.addRow("API key", kr)
+        self.model = QComboBox()
+        for k, d in ai.MODELS.items():
+            self.model.addItem(d, k)
+        self.model.setCurrentIndex(max(0, self.model.findData(settings.get("ai_model", ai.DEFAULT_MODEL))))
+        f.addRow("Model", self.model)
+        self.test_lbl = muted("", False)
+        tr = QHBoxLayout(); tr.addWidget(text_button("Test key", "check", self.test)); tr.addWidget(self.test_lbl, 1)
+        f.addRow("", tr)
+        lay.addLayout(f)
+        lay.addWidget(section("Captions"))
+        g = QFormLayout()
+        self.wm = QComboBox()
+        for k, d in captions.MODELS.items():
+            self.wm.addItem(f"{k.title()} — {d}", k)
+        self.wm.setCurrentIndex(max(0, self.wm.findData(settings.get("whisper_model", "base"))))
+        g.addRow("Speech model", self.wm)
+        lay.addLayout(g)
+        lay.addWidget(muted(f"Models and caches live in {engine.app_data_dir()}"))
+        br = QHBoxLayout(); br.addStretch()
+        c = QPushButton("Cancel"); c.clicked.connect(self.reject)
+        ok = text_button("Save", "check", self._save, "accent")
+        br.addWidget(c); br.addWidget(ok); lay.addLayout(br)
+        self._w = None
+
+    def test(self):
+        k = self.key.text().strip()
+        if not k:
+            self.test_lbl.setText("Enter a key first"); return
+        self.test_lbl.setText("Testing…")
+        self._w = Worker(lambda w: ai.test_key(k, self.model.currentData()))
+        self._w.done.connect(lambda r: self.test_lbl.setText("✓ Key works"))
+        self._w.failed.connect(lambda e: self.test_lbl.setText("✗ " + ("Invalid key" if "401" in e or "auth" in e.lower() else e[:80])))
+        self._w.start()
+
+    def _save(self):
+        self.settings["api_key"] = self.key.text().strip()
+        self.settings["ai_model"] = self.model.currentData()
+        self.settings["whisper_model"] = self.wm.currentData()
+        self.accept()
+
+
+class StartDialog(QDialog):
+    """Welcome screen: new / open / recent / auto-edit."""
+
+    def __init__(self, recent: list[str], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Welcome to Killcam"); self.setMinimumSize(760, 460)
+        self.choice, self.path = None, None
+        lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(0)
+        left = QWidget(); left.setStyleSheet("background:qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #2A0F16, stop:1 #0B0C10);")
+        ll = QVBoxLayout(left); ll.setContentsMargins(28, 30, 28, 28); ll.setSpacing(10)
+        logo = QLabel(); logo.setPixmap(icons.pixmap("bolt", 40, ACCENT)); ll.addWidget(logo)
+        t = QLabel("KILLCAM"); t.setStyleSheet(f"font-size:26pt; font-weight:900; color:{ACCENT}; letter-spacing:2px;")
+        ll.addWidget(t)
+        ll.addWidget(muted("Pro gameplay editing with an AI director."))
+        ll.addSpacing(16)
+        for lab, ic, key, obj in [("New project", "plus", "new", "accent"), ("Auto-edit my gameplay", "sparkles", "auto", None),
+                                  ("Open project…", "folder", "open", None)]:
+            b = text_button(lab, ic, lambda _=False, k=key: self._pick(k), obj); b.setMinimumHeight(40); ll.addWidget(b)
+        ll.addStretch()
+        ll.addWidget(muted("v3.0"))
+        right = QWidget(); rl = QVBoxLayout(right); rl.setContentsMargins(26, 30, 26, 26)
+        rl.addWidget(section("Recent projects"))
+        self.list = QListWidget()
+        for p in recent:
+            if os.path.exists(p):
+                it = QListWidgetItem(icons.icon("film"), f"{os.path.basename(p)}\n{os.path.dirname(p)}")
+                it.setData(Qt.UserRole, p); self.list.addItem(it)
+        if not self.list.count():
+            it = QListWidgetItem("No recent projects yet"); it.setFlags(Qt.NoItemFlags); self.list.addItem(it)
+        self.list.itemDoubleClicked.connect(lambda it: it.data(Qt.UserRole) and self._pick("recent", it.data(Qt.UserRole)))
+        rl.addWidget(self.list, 1)
+        tips = muted("Tip: drag gameplay files anywhere onto the editor to import them.")
+        rl.addWidget(tips)
+        lay.addWidget(left, 5); lay.addWidget(right, 6)
+
+    def _pick(self, k, path=None):
+        self.choice, self.path = k, path
+        self.accept()

@@ -46,7 +46,7 @@ jobs:
         shell: pwsh
         run: |
           if ("${{ github.ref_type }}" -eq "tag") { $v = "${{ github.ref_name }}".TrimStart("v") }
-          else { $v = "2.0.${{ github.run_number }}" }
+          else { $v = "3.0.${{ github.run_number }}" }
           "version=$v" >> $env:GITHUB_OUTPUT
 
       - name: Build Killcam.exe (PyInstaller)
@@ -60,15 +60,30 @@ jobs:
           --exclude-module PySide6.Qt3DCore --exclude-module PySide6.QtQuick3D
           --exclude-module PySide6.QtCharts --exclude-module PySide6.QtDataVisualization
           --exclude-module tkinter
+          --collect-all faster_whisper --collect-binaries ctranslate2 --collect-binaries onnxruntime
+          --collect-submodules av --collect-binaries av
+          --collect-submodules anthropic --collect-data anthropic
+          --hidden-import PySide6.QtSvg
           run_killcam.py
 
-      - name: Self-test the built exe
+      - name: Make a speech sample (Windows TTS) for the captions test
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Speech
+          $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+          $s.Rate = -1
+          $s.SetOutputToWaveFile("$PWD\speech.wav")
+          $s.Speak("Watch this. Oh my god, that was a clean headshot. Let's go!")
+          $s.Dispose()
+          Get-Item speech.wav | Select-Object Length
+
+      - name: Self-test the built exe (full export + real speech-to-text)
         shell: pwsh
         run: |
           $env:KILLCAM_SELFTEST_LOG = "$PWD\selftest.txt"
           $env:QT_QPA_PLATFORM = "offscreen"
-          $p = Start-Process dist\Killcam\Killcam.exe -ArgumentList "--selftest" -PassThru
-          if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force; if (Test-Path selftest.txt) { Get-Content selftest.txt }; throw "Self-test timed out" }
+          $p = Start-Process dist\Killcam\Killcam.exe -ArgumentList "--selftest","--captions","$PWD\speech.wav" -PassThru
+          if (-not $p.WaitForExit(600000)) { Stop-Process -Id $p.Id -Force; if (Test-Path selftest.txt) { Get-Content selftest.txt }; throw "Self-test timed out" }
           if (Test-Path selftest.txt) { Get-Content selftest.txt }
           if ($p.ExitCode -ne 0) { throw "Self-test failed (exit $($p.ExitCode))" }
 
@@ -99,6 +114,8 @@ jobs:
           name: Killcam ${{ steps.ver.outputs.version }}
           prerelease: ${{ github.ref_type != 'tag' }}
           body: |
+            **New in 3.0:** AI Director (offline Auto Edit + Claude assistant), auto captions, beat sync, overlays/PiP, keyframed zoom, speed ramps, redesigned interface.
+
             **Install:** download `KillcamSetup-${{ steps.ver.outputs.version }}.exe` and run it.
             **No install:** download the portable zip, unzip it and run `Killcam.exe`.
             FFmpeg is included. Windows may show a SmartScreen warning because the app isn't code-signed. Click *More info → Run anyway*.

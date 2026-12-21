@@ -1,4 +1,4 @@
-"""Killcam editing engine (v2).
+"""Killcam editing engine (v3).
 
 GUI-free core built on FFmpeg, so it can be tested headlessly and mirrored
 by the Android port.
@@ -161,6 +161,11 @@ class TextStyle:
     duration: float = 0.0           # 0 = until end of clip
 
 
+def _smooth(u: float) -> float:
+    u = min(1.0, max(0.0, u))
+    return u * u * (3 - 2 * u)
+
+
 @dataclass
 class Clip:
     path: str
@@ -172,23 +177,155 @@ class Clip:
     fade_in: float = 0.0
     fade_out: float = 0.0
     color: str = "None"
-    zoom: float = 1.0               # 1.0 .. 2.0 punch-in
-    zoom_x: float = 0.5             # punch-in centre (0..1)
+    zoom: float = 1.0               # static punch-in (used when no keyframes)
+    zoom_x: float = 0.5
     zoom_y: float = 0.5
+    keyframes: list = field(default_factory=list)   # [{"t": local s, "zoom", "x", "y"}], eased
+    ramp: dict = field(default_factory=dict)        # {"at": source s, "speed", "hold", "ease"}
     text: TextStyle = field(default_factory=TextStyle)
-    label: str = ""                 # e.g. "Gunfight" from highlight scan
+    label: str = ""
+
+    # ---- speed / ramp
+    def segments(self) -> list[tuple[float, float, float]]:
+        """Source ranges and their playback speeds (a ramp becomes eased steps)."""
+        base = self.speed
+        r = self.ramp
+        if not r or not (self.start < r.get("at", -1) < self.end):
+            return [(self.start, self.end, base)]
+        slow = max(0.1, min(float(r.get("speed", 0.35)), 4.0))
+        hold = max(0.05, float(r.get("hold", 0.8)))
+        ease = max(0.0, float(r.get("ease", 0.4)))
+        a = float(r["at"])
+        steps = 4 if ease > 0.05 else 0
+        pts = []
+        h0, h1 = a - hold / 2, a + hold / 2
+        for k in range(steps):           # ease in
+            s0 = h0 - ease + ease * k / steps
+            pts.append((s0, s0 + ease / steps, base * (slow / base) ** ((k + 0.5) / steps)))
+        pts.append((h0, h1, slow))
+        for k in range(steps):           # ease out
+            s0 = h1 + ease * k / steps
+            pts.append((s0, s0 + ease / steps, base * (slow / base) ** (1 - (k + 0.5) / steps)))
+        segs, cur = [], self.start
+        for s0, s1, sp in pts:
+            s0, s1 = max(s0, self.start), min(s1, self.end)
+            if s1 - s0 < 1 / 120:
+                continue
+            if s0 > cur + 1 / 120:
+                segs.append((cur, s0, base))
+            segs.append((max(s0, cur), s1, sp))
+            cur = s1
+        if self.end - cur > 1 / 120:
+            segs.append((cur, self.end, base))
+        return segs or [(self.start, self.end, base)]
 
     @property
     def length(self) -> float:
-        return max(0.0, (self.end - self.start) / self.speed)
+        return max(0.0, sum((s1 - s0) / sp for s0, s1, sp in self.segments()))
+
+    def src_to_local(self, ts: float) -> float:
+        acc = 0.0
+        for s0, s1, sp in self.segments():
+            if ts <= s1:
+                return acc + max(0.0, ts - s0) / sp
+            acc += (s1 - s0) / sp
+        return acc
+
+    def local_to_src(self, tl: float) -> tuple[float, float]:
+        """-> (source time, speed at that point)"""
+        acc = 0.0
+        segs = self.segments()
+        for s0, s1, sp in segs:
+            d = (s1 - s0) / sp
+            if tl <= acc + d:
+                return s0 + (tl - acc) * sp, sp
+            acc += d
+        return self.end, segs[-1][2]
+
+    # ---- motion
+    def zoom_at(self, tl: float) -> tuple[float, float, float]:
+        kf = sorted(self.keyframes, key=lambda k: k["t"])
+        if not kf:
+            return self.zoom, self.zoom_x, self.zoom_y
+        if tl <= kf[0]["t"]:
+            k = kf[0]; return k["zoom"], k["x"], k["y"]
+        for a, b in zip(kf, kf[1:]):
+            if tl <= b["t"]:
+                s = _smooth((tl - a["t"]) / max(1e-6, b["t"] - a["t"]))
+                return tuple(a[q] + (b[q] - a[q]) * s for q in ("zoom", "x", "y"))
+        k = kf[-1]; return k["zoom"], k["x"], k["y"]
+
+    def has_motion(self) -> bool:
+        return bool(self.keyframes) or self.zoom > 1.001
 
     def split(self, at: float) -> tuple["Clip", "Clip"]:
+        """Split at a source time."""
         if not (self.start < at < self.end):
             raise ValueError("split point must be inside the clip")
+        cut = self.src_to_local(at)
         a, b = copy.deepcopy(self), copy.deepcopy(self)
         a.end, a.fade_out = at, 0.0
         b.start, b.fade_in, b.text = at, 0.0, TextStyle()
+        if self.keyframes:
+            z, x, y = self.zoom_at(cut)
+            a.keyframes = [k for k in self.keyframes if k["t"] < cut] + [{"t": cut, "zoom": z, "x": x, "y": y}]
+            b.keyframes = [{"t": 0.0, "zoom": z, "x": x, "y": y}] + \
+                          [dict(k, t=k["t"] - cut) for k in self.keyframes if k["t"] > cut]
+        if self.ramp:
+            (b if self.ramp.get("at", 0) >= at else a).ramp = dict(self.ramp)
+            (a if self.ramp.get("at", 0) >= at else b).ramp = {}
         return a, b
+
+
+@dataclass
+class Overlay:
+    path: str
+    start: float = 0.0              # timeline seconds
+    end: float = 5.0
+    x: float = 0.85                 # centre, fraction of frame
+    y: float = 0.15
+    scale: float = 0.2              # width as fraction of frame width
+    opacity: float = 1.0
+    fade: float = 0.3
+    src_start: float = 0.0          # for video overlays
+    name: str = ""
+
+    @property
+    def is_video(self) -> bool:
+        return self.path.lower().endswith((".mp4", ".mkv", ".mov", ".webm", ".avi", ".gif"))
+
+
+CAPTION_STYLES = {   # preset -> overrides
+    "Hype": dict(font="Impact", size=7.5, color="#FFFFFF", highlight="#FFE14D", outline="#000000",
+                 uppercase=True, words=3, box=False, pop=True),
+    "Clean": dict(font="Segoe UI Bold", size=5.0, color="#FFFFFF", highlight="#FFFFFF", outline="#000000",
+                  uppercase=False, words=6, box=False, pop=False),
+    "Boxed": dict(font="Arial Black", size=5.5, color="#FFFFFF", highlight="#FF4655", outline="#000000",
+                  uppercase=True, words=4, box=True, pop=False),
+    "Neon": dict(font="Bahnschrift", size=6.5, color="#FFFFFF", highlight="#00F0FF", outline="#7A00FF",
+                 uppercase=True, words=3, box=False, pop=True),
+}
+
+
+@dataclass
+class CaptionSettings:
+    enabled: bool = False
+    style: str = "Hype"
+    font: str = "Impact"
+    size: float = 7.5               # % of frame short side
+    color: str = "#FFFFFF"
+    highlight: str = "#FFE14D"      # current word
+    outline: str = "#000000"
+    uppercase: bool = True
+    words: int = 3                  # max words per line
+    box: bool = False
+    pop: bool = True
+    position: float = 0.72          # vertical centre, fraction of frame height
+
+    def apply_style(self, name: str):
+        self.style = name
+        for k, v in CAPTION_STYLES.get(name, {}).items():
+            setattr(self, k, v)
 
 
 @dataclass
@@ -200,11 +337,16 @@ class Project:
     fps: int = 60
     music_path: str = ""
     music_volume: float = 0.35
+    music_start: float = 0.0        # seconds into the song
     music_duck: bool = True         # lower music while the game is loud
+    beat_pulse: float = 0.0         # 0 = off, else zoom amount per beat (e.g. 0.05)
     loudness: bool = True           # normalise to -14 LUFS (YouTube/TikTok target)
     encoder: str = "libx264"
-    quality: int = 20               # CRF/CQ-style: lower = better
-    version: int = 2
+    quality: int = 20
+    overlays: list[Overlay] = field(default_factory=list)
+    captions: CaptionSettings = field(default_factory=CaptionSettings)
+    transcripts: dict = field(default_factory=dict)   # source path -> [[start, end, word], ...]
+    version: int = 3
 
     def transition_length(self) -> float:
         if self.transition == "None" or len(self.clips) < 2:
@@ -215,12 +357,20 @@ class Project:
         T = self.transition_length()
         return max(0.0, sum(c.length for c in self.clips) - T * max(0, len(self.clips) - 1))
 
+    def export_offsets(self) -> list[float]:
+        T, o, out = self.transition_length(), 0.0, []
+        for c in self.clips:
+            out.append(o); o += c.length - T
+        return out
+
     def to_dict(self) -> dict:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, d: dict) -> "Project":
         d = dict(d)
+        tfields = {f.name for f in fields(TextStyle)}
+        cfields = {f.name for f in fields(Clip)}
         clips = []
         for c in d.pop("clips", []):
             c = dict(c)
@@ -228,10 +378,13 @@ class Project:
             if isinstance(t, str):              # v1 project: text was a plain string
                 t = {"text": t, "position": c.pop("text_pos", "bottom").capitalize()}
             c.pop("text_pos", None)
-            known = {f.name for f in fields(Clip)}
-            clip = Clip(**{k: v for k, v in c.items() if k in known})
-            clip.text = TextStyle(**{k: v for k, v in t.items() if k in {f.name for f in fields(TextStyle)}})
+            clip = Clip(**{k: v for k, v in c.items() if k in cfields})
+            clip.text = TextStyle(**{k: v for k, v in t.items() if k in tfields})
             clips.append(clip)
+        ofields = {f.name for f in fields(Overlay)}
+        overlays = [Overlay(**{k: v for k, v in o.items() if k in ofields}) for o in d.pop("overlays", [])]
+        capd = d.pop("captions", {}) or {}
+        caps = CaptionSettings(**{k: v for k, v in capd.items() if k in {f.name for f in fields(CaptionSettings)}})
         known = {f.name for f in fields(cls)}
         p = cls(**{k: v for k, v in d.items() if k in known})
         if p.preset not in PRESETS:     # v1 keys
@@ -239,19 +392,54 @@ class Project:
                         "shorts_crop": "vert_crop"}.get(p.preset, "yt1080")
         if p.transition == "none":
             p.transition = "None"
-        p.clips = clips
+        p.clips, p.overlays, p.captions = clips, overlays, caps
+        p.transcripts = dict(p.transcripts or {})
         return p
 
     def save(self, path: str) -> None:
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.to_dict(), f, indent=2)
+            json.dump(self.to_dict(), f, indent=1)
         os.replace(tmp, path)
 
     @classmethod
     def load(cls, path: str) -> "Project":
         with open(path, encoding="utf-8") as f:
             return cls.from_dict(json.load(f))
+
+    # ---- captions: map source-anchored words onto the timeline
+    def caption_words(self, offsets: Optional[list[float]] = None) -> list[tuple[float, float, str]]:
+        offsets = offsets if offsets is not None else self.export_offsets()
+        out = []
+        for c, off in zip(self.clips, offsets):
+            for s, e, w in self.transcripts.get(c.path, []):
+                mid = (s + e) / 2
+                if c.start <= mid < c.end:
+                    ts, te = c.src_to_local(max(s, c.start)), c.src_to_local(min(e, c.end))
+                    out.append((off + ts, off + max(te, ts + 0.05), w))
+        out.sort()
+        return out
+
+    def caption_lines(self, offsets: Optional[list[float]] = None):
+        """Group words into short lines -> [(start, end, [(ws, we, word), ...])]"""
+        words = self.caption_words(offsets)
+        cap = self.captions
+        lines, cur = [], []
+        for w in words:
+            gap = cur and (w[0] - cur[-1][1] > 0.6)
+            punct = cur and cur[-1][2].rstrip()[-1:] in ".!?,"
+            if cur and (len(cur) >= max(1, cap.words) or gap or punct):
+                lines.append(cur); cur = []
+            cur.append(w)
+        if cur:
+            lines.append(cur)
+        out = []
+        for i, ln in enumerate(lines):
+            end = ln[-1][1] + 0.15
+            if i + 1 < len(lines):
+                end = min(end, lines[i + 1][0][0])
+            out.append((ln[0][0], max(end, ln[-1][1]), ln))
+        return out
 
 
 # ======================================================================= analysis
@@ -282,6 +470,16 @@ def probe(path: str) -> MediaInfo:
         width=int(v["width"]), height=int(v["height"]), fps=round(fps, 2),
         has_audio=any(s["codec_type"] == "audio" for s in d["streams"]),
         vcodec=v.get("codec_name", ""), size_mb=float(d["format"].get("size", 0)) / 1e6)
+
+
+@lru_cache(maxsize=256)
+def media_duration(path: str) -> float:
+    """Duration of any media file (audio-only included)."""
+    r = _run([FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path])
+    try:
+        return float(r.stdout.decode().strip())
+    except ValueError:
+        return 0.0
 
 
 def _cache_key(path: str, *extra) -> str:
@@ -557,6 +755,32 @@ class ExportPlan:
     tempdir: str
 
 
+def _kf_expr(kf: list[dict], key: str) -> str:
+    """Piecewise smooth-step expression of t for one keyframed value."""
+    kf = sorted(kf, key=lambda k: k["t"])
+    E = f"{kf[-1][key]:.4f}"
+    for a, b in reversed(list(zip(kf, kf[1:]))):
+        dt = max(1e-3, b["t"] - a["t"])
+        u = f"min(1,max(0,(t-{a['t']:.3f})/{dt:.3f}))"
+        E = f"if(lt(t,{b['t']:.3f}),{a[key]:.4f}+({b[key] - a[key]:.4f})*{u}*{u}*(3-2*{u}),{E})"
+    return f"if(lt(t,{kf[0]['t']:.3f}),{kf[0][key]:.4f},{E})"
+
+
+def _fit_chain(v: str, i: int, pre: Preset, W: int, H: int, graph: list[str]):
+    if pre.fit == "pad":
+        graph.append(v + f",scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos,"
+                         f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[base{i}]")
+    elif pre.fit == "crop":
+        graph.append(v + f",scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,"
+                         f"crop={W}:{H},setsar=1[base{i}]")
+    else:   # blurred fill, blur at quarter size for speed
+        graph.append(v + f",split[s{i}a][s{i}b]")
+        graph.append(f"[s{i}a]scale={W//4}:{H//4}:force_original_aspect_ratio=increase,"
+                     f"crop={W//4}:{H//4},boxblur=10:2,eq=brightness=-0.1:saturation=1.2,scale={W}:{H}[bg{i}]")
+        graph.append(f"[s{i}b]scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos[fg{i}]")
+        graph.append(f"[bg{i}][fg{i}]overlay=(W-w)/2:(H-h)/2,setsar=1[base{i}]")
+
+
 def build_export(project: Project, out_path: str) -> ExportPlan:
     if not project.clips:
         raise ValueError("The timeline is empty")
@@ -565,7 +789,7 @@ def build_export(project: Project, out_path: str) -> ExportPlan:
     tmp = tempfile.mkdtemp(prefix="killcam_")
     n = len(project.clips)
     T = project.transition_length()
-    use_xf = T > 0
+    total = project.total_length()
 
     cmd = [FFMPEG, "-y", "-hide_banner", "-nostdin"]
     graph: list[str] = []
@@ -575,26 +799,31 @@ def build_export(project: Project, out_path: str) -> ExportPlan:
     for i, c in enumerate(project.clips):
         info = probe(c.path)
         L = c.length
-        v = f"[{i}:v]setpts=(PTS-STARTPTS)/{c.speed:.4f},fps={FPS}"
-        if c.zoom > 1.001:
+        segs = c.segments()
+        # ---- video: speed / ramp
+        if len(segs) == 1:
+            v = f"[{i}:v]setpts=(PTS-STARTPTS)/{segs[0][2]:.4f},fps={FPS}"
+        else:
+            m = len(segs)
+            graph.append(f"[{i}:v]split={m}" + "".join(f"[vs{i}_{k}]" for k in range(m)))
+            for k, (s0, s1, sp) in enumerate(segs):
+                graph.append(f"[vs{i}_{k}]trim=start={s0 - c.start:.4f}:end={s1 - c.start:.4f},"
+                             f"setpts=(PTS-STARTPTS)/{sp:.4f}[vt{i}_{k}]")
+            graph.append("".join(f"[vt{i}_{k}]" for k in range(m)) + f"concat=n={m}:v=1:a=0[vr{i}]")
+            v = f"[vr{i}]fps={FPS}"
+        # ---- motion
+        sw, sh = info.width // 2 * 2, info.height // 2 * 2
+        if c.keyframes:
+            Z, X, Y = (_kf_expr(c.keyframes, k) for k in ("zoom", "x", "y"))
+            v += (f",scale=w='2*trunc(iw*max(1,{Z})/2)':h='2*trunc(ih*max(1,{Z})/2)':eval=frame:flags=bicubic,"
+                  f"crop=w={sw}:h={sh}:x='(iw-{sw})*({X})':y='(ih-{sh})*({Y})'")
+        elif c.zoom > 1.001:
             z = min(c.zoom, 3.0)
             v += (f",crop=iw/{z:.3f}:ih/{z:.3f}:"
                   f"(iw-iw/{z:.3f})*{c.zoom_x:.3f}:(ih-ih/{z:.3f})*{c.zoom_y:.3f}")
         if COLOR_GRADES.get(c.color):
             v += "," + COLOR_GRADES[c.color]
-        if pre.fit == "pad":
-            graph.append(v + f",scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos,"
-                             f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[base{i}]")
-        elif pre.fit == "crop":
-            graph.append(v + f",scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,"
-                             f"crop={W}:{H},setsar=1[base{i}]")
-        else:   # blurred fill, blur at quarter size for speed
-            graph.append(v + f",split[s{i}a][s{i}b]")
-            graph.append(f"[s{i}a]scale={W//4}:{H//4}:force_original_aspect_ratio=increase,"
-                         f"crop={W//4}:{H//4},boxblur=10:2,eq=brightness=-0.1:saturation=1.2,"
-                         f"scale={W}:{H}[bg{i}]")
-            graph.append(f"[s{i}b]scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos[fg{i}]")
-            graph.append(f"[bg{i}][fg{i}]overlay=(W-w)/2:(H-h)/2,setsar=1[base{i}]")
+        _fit_chain(v, i, pre, W, H, graph)
 
         chain = []
         txt = _strip_emoji(c.text.text)
@@ -611,10 +840,19 @@ def build_export(project: Project, out_path: str) -> ExportPlan:
         chain.append("format=yuv420p")
         graph.append(f"[base{i}]" + ",".join(chain) + f"[v{i}]")
 
+        # ---- audio
         if info.has_audio and not c.mute:
-            a = f"[{i}:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo"
-            if abs(c.speed - 1.0) > 1e-3:
-                a += "," + _atempo_chain(c.speed)
+            pre_a = f"[{i}:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo"
+            if len(segs) == 1:
+                a = pre_a + ("," + _atempo_chain(segs[0][2]) if abs(segs[0][2] - 1) > 1e-3 else "")
+            else:
+                m = len(segs)
+                graph.append(pre_a + f",asplit={m}" + "".join(f"[as{i}_{k}]" for k in range(m)))
+                for k, (s0, s1, sp) in enumerate(segs):
+                    graph.append(f"[as{i}_{k}]atrim=start={s0 - c.start:.4f}:end={s1 - c.start:.4f},"
+                                 f"asetpts=PTS-STARTPTS,{_atempo_chain(sp)}[at{i}_{k}]")
+                graph.append("".join(f"[at{i}_{k}]" for k in range(m)) + f"concat=n={m}:v=0:a=1[ar{i}]")
+                a = f"[ar{i}]anull"
             if abs(c.volume - 1.0) > 1e-3:
                 a += f",volume={c.volume:.3f}"
             if c.fade_in > 0:
@@ -626,7 +864,8 @@ def build_export(project: Project, out_path: str) -> ExportPlan:
             a = f"anullsrc=r=48000:cl=stereo,atrim=0:{L:.3f}"
         graph.append(a + f",apad=whole_dur={L:.3f},atrim=0:{L:.3f},asetpts=PTS-STARTPTS[a{i}]")
 
-    if use_xf:
+    # ---- join clips
+    if T > 0:
         vprev, aprev, offset = "v0", "a0", 0.0
         tr = project.transition.lower()
         for i in range(1, n):
@@ -635,17 +874,73 @@ def build_export(project: Project, out_path: str) -> ExportPlan:
             graph.append(f"[{vprev}][v{i}]xfade=transition={tr}:duration={T:.3f}:offset={offset:.3f}[{vo}]")
             graph.append(f"[{aprev}][a{i}]acrossfade=d={T:.3f}[{ao}]")
             vprev, aprev = vo, ao
+    elif n > 1:
+        graph.append("".join(f"[v{i}][a{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=1[vcat][game]")
     else:
-        ins = "".join(f"[v{i}][a{i}]" for i in range(n))
-        graph.append(f"{ins}concat=n={n}:v=1:a=1[vcat][game]")
-    total = project.total_length()
+        graph.append("[v0]null[vcat]"); graph.append("[a0]anull[game]")
+    vcur = "vcat"
+    next_in = n
 
-    graph.append("[vcat]null[vout]")
+    # ---- beat pulse (zoom bump on every beat of the music)
+    from . import beats as _beats
+    pp = _beats.pulse_params(project) if project.music_path else None
+    if pp:
+        ph, per = pp
+        A, D = min(project.beat_pulse, 0.2), min(0.2, per * 0.45)
+        Z = f"(1+{A:.3f}*pow(max(0,1-mod(t-{ph:.3f}+{per * 1000:.3f},{per:.4f})/{D:.3f}),2))"
+        graph.append(f"[{vcur}]scale=w='2*trunc({W}*{Z}/2)':h='2*trunc({H}*{Z}/2)':eval=frame:flags=bicubic,"
+                     f"crop={W}:{H}:(iw-{W})/2:(ih-{H})/2,setsar=1[vpulse]")
+        vcur = "vpulse"
 
+    # ---- music input (index reserved before overlays)
+    music_in = None
     if project.music_path:
+        music_in = next_in; next_in += 1
+        if project.music_start > 0:
+            cmd += ["-ss", f"{project.music_start:.3f}"]
         cmd += ["-stream_loop", "-1", "-i", project.music_path]
-        mus = (f"[{n}:a]aresample=48000,aformat=channel_layouts=stereo,"
-               f"volume={project.music_volume:.2f},atrim=0:{total:.3f},"
+
+    # ---- overlays (logos, stickers, picture-in-picture)
+    for j, o in enumerate(project.overlays):
+        if not os.path.exists(o.path) or o.end <= o.start:
+            continue
+        dur = min(o.end, total) - o.start
+        if dur <= 0:
+            continue
+        if o.is_video:
+            cmd += ["-ss", f"{o.src_start:.3f}", "-t", f"{dur:.3f}", "-i", o.path]
+        else:
+            cmd += ["-loop", "1", "-t", f"{dur:.3f}", "-i", o.path]
+        k = next_in; next_in += 1
+        ow = max(2, int(W * o.scale) // 2 * 2)
+        f = (f"[{k}:v]fps={FPS},format=rgba,scale=w={ow}:h=-2,colorchannelmixer=aa={o.opacity:.3f},"
+             f"setpts=PTS-STARTPTS+{o.start:.3f}/TB")
+        if o.fade > 0:
+            f += (f",fade=t=in:st={o.start:.3f}:d={o.fade:.3f}:alpha=1"
+                  f",fade=t=out:st={max(o.start, o.start + dur - o.fade):.3f}:d={o.fade:.3f}:alpha=1")
+        graph.append(f + f"[ovs{j}]")
+        graph.append(f"[{vcur}][ovs{j}]overlay=x='{W * o.x:.1f}-w/2':y='{H * o.y:.1f}-h/2':"
+                     f"enable='between(t,{o.start:.3f},{o.start + dur:.3f})':eof_action=pass[ovl{j}]")
+        vcur = f"ovl{j}"
+
+    # ---- captions
+    if project.captions.enabled and project.transcripts:
+        from . import captions as _cap
+        ass = _cap.build_ass(project, W, H)
+        if "Dialogue:" in ass:
+            af = os.path.join(tmp, "captions.ass")
+            with open(af, "w", encoding="utf-8") as f:
+                f.write(ass)
+            fd = r"C:\Windows\Fonts" if IS_WIN else ""
+            opt = f":fontsdir='{_esc_path(fd)}'" if fd and os.path.isdir(fd) else ""
+            graph.append(f"[{vcur}]ass=filename='{_esc_path(af)}'{opt}[vcap]")
+            vcur = "vcap"
+    graph.append(f"[{vcur}]null[vout]")
+
+    # ---- audio mix
+    if music_in is not None:
+        mus = (f"[{music_in}:a]aresample=48000,aformat=channel_layouts=stereo,"
+               f"volume={project.music_volume:.2f},atrim=0:{total:.3f},asetpts=PTS-STARTPTS,"
                f"afade=t=in:d=0.5,afade=t=out:st={max(0, total - 2.5):.3f}:d=2.5")
         if project.music_duck:
             graph.append("[game]asplit[g1][gsc]")
@@ -657,7 +952,6 @@ def build_export(project: Project, out_path: str) -> ExportPlan:
             graph.append("[game][mus]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[amix]")
     else:
         graph.append("[game]anull[amix]")
-
     if project.loudness:
         graph.append("[amix]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[aout]")
     else:
@@ -666,7 +960,6 @@ def build_export(project: Project, out_path: str) -> ExportPlan:
     script = os.path.join(tmp, "graph.txt")
     with open(script, "w", encoding="utf-8") as f:
         f.write(";\n".join(graph))
-
     cmd += [*filter_script_args(script), "-map", "[vout]", "-map", "[aout]",
             *_video_codec_args(project.encoder, project.quality),
             "-pix_fmt", "yuv420p", "-r", str(FPS), "-g", str(FPS * 2),
@@ -721,6 +1014,7 @@ def export_clips_separately(project: Project, folder: str, base: str = "highligh
     for i, c in enumerate(project.clips):
         single = copy.deepcopy(project)
         single.clips = [copy.deepcopy(c)]
+        single.overlays = []
         out = os.path.join(folder, f"{base}_{i + 1:02d}{'_' + c.label.lower() if c.label else ''}.mp4")
         run_export(single, out,
                    (lambda f, e, i=i: on_progress((i + f) / n, -1)) if on_progress else None,

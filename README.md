@@ -1,34 +1,37 @@
-# Killcam 2.0 — Pro Gameplay Video Editor (Windows)
+# Killcam 3.0 — Pro Gameplay Editor with an AI Director (Windows)
 
-Turn hours of BO6, Warzone or any other gameplay into tight highlight reels for YouTube, Shorts, TikTok and Reels.
+Turn hours of Warzone, BO6 or any other gameplay into finished edits for TikTok, Shorts, Reels and YouTube.
 
-## Setup (one time)
-1. Unzip to a folder such as `C:\Killcam`.
-2. Right-click **setup.ps1 → Run with PowerShell**. It installs Python packages and downloads FFmpeg into `bin\`.
-3. Double-click **run.bat**.
+**Download:** grab `KillcamSetup-x.y.z.exe` from [Releases](../../releases). FFmpeg and the speech model engine are included.
 
-Optional: `build_exe.ps1` builds a standalone `dist\Killcam\Killcam.exe` that doesn't need Python.
+## ✨ AI Director
+- **Auto Edit** (offline and free): pick a style (Hype, Cinematic or Clean), a length and a format, then press *Generate*. Killcam:
+  - finds your best fights
+  - opens on a hook and saves the best play for last
+  - punch-zooms on each kill and adds slow-mo to the best moment
+  - adds hype text and syncs cuts to your music
+- **Ask Claude**: describe the edit you want and Claude builds it on your timeline. For example:
+  - *"30-second TikTok of my best kills with captions"*
+  - *"slow-mo the snipe at 2:14"*
+  - *"cut anything boring"*
 
-## Workspace
+  Claude can look at frames to check kills, and it uses every editing tool in the app. Each request is a single undo step. To use it, add an Anthropic API key under **Settings**. Anthropic bills usage, and a typical request costs a few cents.
+
+## Tools
 | Area | What it does |
 |---|---|
-| **Media** | Your recordings. Drag files in from Explorer. Right-click a file for more actions. |
-| **⚡ Highlights** | Scans a recording for gunfights, explosions and callouts, and ranks each moment by intensity. Double-click a result to preview it, then use *Add all* or *Add selected*. |
-| **Monitor** | **Source** shows the raw recording, with In/Out marks and highlight markers. **Timeline** plays your whole edit live, in the export format (16:9, 9:16 or 1:1), with text, zoom and safe areas. |
-| **Inspector** | **Clip**: name, trim, speed (0.25×–4×). **Look**: color grade, punch-in zoom, fades. **Text**: font, size, color, outline, box, position, animation, timing. **Audio**: volume, mute. |
-| **Timeline** | Text, video (filmstrip), game audio (waveform) and music tracks. Drag a clip to reorder it, drag its edges to trim, Ctrl+scroll to zoom, double-click to open the source. |
+| **Highlights** | Finds gunfights, explosions and callouts from the game audio, ranked by intensity. It can also analyze on-screen motion. |
+| **Captions** | Turns your mic into captions on your own PC with Whisper. Styles: Hype, Clean, Boxed and Neon, with the current word highlighted. Fix any line with a double-click. |
+| **Audio & Music** | Detects the beat, snaps cuts to it and adds a zoom pulse on each beat. Lowers the music when the game gets loud, and normalizes loudness to −14 LUFS. |
+| **Overlays** | Logos, stickers, watermarks and picture-in-picture video, with position, size, opacity and fades. |
+| **Motion** | Keyframed zoom and pan with smooth easing, one-click Punch-in and Push-in, and slow-mo speed ramps that ease in and out (audio follows the ramp). |
+| **Look** | Nine color grades (including Punchy, Cinematic and Night Vision), fades and static punch-in zoom. |
+| **Text** | Impact, Bahnschrift and other fonts, outline, box, Pop and Slide animations, and timing. |
+| **Timeline** | Tracks: Titles, Video (filmstrip, keyframe diamonds, slow-mo zones), Overlays, Game audio (waveform), Music (beat grid) and Captions. Trim handles, drag to reorder, snapping, zoom. |
+| **Monitor** | **Source** shows the raw recording with In/Out marks and highlight markers. **Timeline** plays the live edit in the export shape, with text, captions, overlays, zoom and app safe areas. |
+| **Export** | Formats from 720p to 4K, at 30, 60 or 120 fps. Encoders: NVIDIA, AMD, Intel or CPU. Batch mode exports every clip as its own Short. |
 
-## Export
-- **Formats:** YouTube 1080p, 1440p and 4K; Shorts/TikTok/Reels 9:16 with blurred fill or center crop; Square; 720p for X and Discord. Each at 30, 60 or 120 fps.
-- **Encoders:** Killcam detects which ones work on your PC: NVIDIA NVENC, AMD AMF, Intel Quick Sync, or CPU x264/x265.
-- **Batch mode:** exports every clip as its own video, useful for a week of Shorts in one go.
-- **Audio:** normalizes loudness to −14 LUFS, the level YouTube and TikTok target. Background music lowers automatically when the game gets loud.
-- **Progress:** shows the time left, and *Show in folder* opens the result when it's done.
-
-## Safety
-- **Undo/redo:** works for every edit, up to 200 steps.
-- **Autosave:** saves every 30 seconds and offers to recover your edit after a crash.
-- **Originals:** your recordings are never modified. Projects are saved as `.killcam` files, and v1 projects still open.
+Projects autosave every 30 seconds and recover after a crash. Undo and redo cover every edit. Your recordings are never changed.
 
 ## Shortcuts (F1 in the app)
 | Key | Action |
@@ -37,20 +40,28 @@ Optional: `build_exe.ps1` builds a standalone `dist\Killcam\Killcam.exe` that do
 | J / L | Back / forward 5 s |
 | ← / → | Previous / next frame |
 | ↑ / ↓ | Previous / next cut |
-| I / O | Mark In / Out |
-| A | Add marked range to timeline |
+| I / O / A | Mark In / Mark Out / add the marked range |
 | S | Split at playhead |
 | Q / W | Trim clip start / end to playhead |
-| Del | Delete clip |
+| R | Slow-mo ramp at playhead |
+| Ctrl+K | Zoom keyframe at playhead |
+| B | Snap cuts to beats |
+| N | Toggle snapping |
 | Ctrl+D | Duplicate clip |
+| Del | Delete clip |
 | Ctrl+Z / Ctrl+Shift+Z | Undo / redo |
-| = / − | Zoom timeline in / out |
-| Shift+Z | Fit timeline |
+| Alt+1…6 | Switch panels |
+| Ctrl+L | Ask Claude |
 | Ctrl+E | Export |
 
-## Code layout
-- `killcam/engine.py`: the FFmpeg engine (analysis, highlights, export). It has no UI code, so the Android version can share its design.
-- `killcam/timeline.py`: the custom timeline.
-- `killcam/monitor.py`: the Source/Program monitor.
-- `killcam/app.py`: the main window, inspector, highlights panel, export dialog, undo and autosave.
-- `killcam/theme.py`, `killcam/assets.py`: styling and background thumbnail/waveform loading.
+## Code
+| File | What it contains |
+|---|---|
+| `engine.py` | Edit model and FFmpeg export graph (speed ramps, keyframes, overlays, captions, beat pulse, transitions, mix) |
+| `autoedit.py` | Offline AI Director |
+| `ai.py` | Claude tool-use assistant (21 editing tools, vision) |
+| `captions.py` | Whisper transcription and karaoke-style ASS captions |
+| `beats.py` | Tempo and beat detection, snap-to-beat |
+| `app.py`, `panels.py`, `inspector.py`, `timeline.py`, `monitor.py`, `dialogs.py`, `widgets.py`, `icons.py`, `theme.py` | Interface |
+
+Every push to `main` builds and self-tests the Windows installer on GitHub Actions. The self-test runs a full-feature export and real speech-to-text.

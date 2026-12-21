@@ -1,0 +1,721 @@
+"""Left-side panels: Media, Highlights, AI Director, Captions, Audio, Overlays."""
+from __future__ import annotations
+
+import html
+import os
+
+from PySide6.QtCore import Qt, QSize, Signal, QTimer
+from PySide6.QtGui import QIcon, QPixmap, QTextCursor
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
+                               QSpinBox, QDoubleSpinBox, QCheckBox, QComboBox, QProgressBar, QFormLayout, QScrollArea,
+                               QFrame, QTextBrowser, QPlainTextEdit, QAbstractItemView, QMenu, QFileDialog, QGridLayout,
+                               QLineEdit, QSizePolicy)
+
+from . import engine, beats, autoedit, captions, ai, icons
+from .engine import Clip, Overlay, PRESETS, CAPTION_STYLES, FONTS
+from .theme import fmt_short, ACCENT, MUTED
+from .widgets import section, muted, hline, text_button, icon_button, Chips, ColorButton, SliderRow, Worker
+
+AUDIO_FILTER = "Audio (*.mp3 *.wav *.m4a *.aac *.ogg *.flac)"
+IMAGE_FILTER = "Images (*.png *.jpg *.jpeg *.webp *.gif)"
+VIDEO_FILTER = "Videos (*.mp4 *.mkv *.mov *.webm *.avi)"
+
+
+def scroll(widget: QWidget) -> QScrollArea:
+    sa = QScrollArea(); sa.setWidget(widget); sa.setWidgetResizable(True); sa.setFrameShape(QFrame.NoFrame)
+    sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    return sa
+
+
+class Panel(QWidget):
+    title = ""
+    subtitle = ""
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.body = QWidget()
+        self.lay = QVBoxLayout(self.body); self.lay.setContentsMargins(2, 0, 6, 8); self.lay.setSpacing(10)
+        outer = QVBoxLayout(self); outer.setContentsMargins(12, 12, 6, 6); outer.setSpacing(6)
+        h = QLabel(self.title); h.setObjectName("h1"); outer.addWidget(h)
+        if self.subtitle:
+            outer.addWidget(muted(self.subtitle))
+        outer.addSpacing(4)
+        outer.addWidget(scroll(self.body), 1)
+
+    @property
+    def p(self):
+        return self.win.project
+
+    def refresh(self):
+        pass
+
+
+# ============================================================ Media
+class MediaPanel(Panel):
+    title, subtitle = "Media", "Your gameplay recordings. Drag files onto the window or import."
+
+    def __init__(self, win):
+        super().__init__(win)
+        row = QHBoxLayout()
+        row.addWidget(text_button("Import", "import", win.import_videos, "accent"))
+        row.addWidget(text_button("Auto-edit all", "sparkles", lambda: win.show_panel("ai")))
+        self.lay.addLayout(row)
+        self.list = QListWidget(); self.list.setViewMode(QListWidget.IconMode); self.list.setIconSize(QSize(132, 74))
+        self.list.setGridSize(QSize(146, 120)); self.list.setResizeMode(QListWidget.Adjust); self.list.setMovement(QListWidget.Static)
+        self.list.setWordWrap(True); self.list.setSpacing(4); self.list.setMinimumHeight(300)
+        self.list.itemDoubleClicked.connect(lambda it: win.open_in_source(it.data(Qt.UserRole)))
+        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self._menu)
+        self.lay.addWidget(self.list, 1)
+        self.lay.addWidget(muted("Double-click to preview in the Source monitor. Right-click for more."))
+
+    def add_item(self, path, info):
+        pm = self.win.assets.thumb_sync(path, min(5.0, info.duration / 2), 264)
+        it = QListWidgetItem(QIcon(pm), f"{os.path.basename(path)}\n{fmt_short(info.duration)} · {info.height}p{info.fps:g}")
+        it.setData(Qt.UserRole, path); it.setToolTip(path)
+        self.list.addItem(it)
+        return it
+
+    def selected_paths(self):
+        return [it.data(Qt.UserRole) for it in self.list.selectedItems()]
+
+    def _menu(self, pos):
+        it = self.list.itemAt(pos)
+        if not it:
+            return
+        path = it.data(Qt.UserRole); w = self.win
+        m = QMenu(self)
+        m.addAction(icons.icon("eye"), "Open in Source monitor", lambda: w.open_in_source(path))
+        m.addAction(icons.icon("plus"), "Add whole video to timeline",
+                    lambda: w.add_clips([Clip(path, 0, w.media[path].duration)], "Add video"))
+        m.addAction(icons.icon("bolt"), "Find highlights", lambda: (w.show_panel("highlights"), w.panels["highlights"].scan(path)))
+        m.addAction(icons.icon("captions"), "Generate captions", lambda: (w.show_panel("captions"), w.panels["captions"].transcribe([path])))
+        m.addSeparator()
+        m.addAction(icons.icon("folder"), "Show in folder", lambda: w.reveal(path))
+        m.addAction(icons.icon("trash"), "Remove from project", lambda: w.remove_media(path))
+        m.exec(self.list.mapToGlobal(pos))
+
+
+# ============================================================ Highlights
+class HighlightRow(QWidget):
+    def __init__(self, h, pm):
+        super().__init__()
+        lay = QHBoxLayout(self); lay.setContentsMargins(4, 2, 4, 2)
+        img = QLabel(); img.setFixedSize(100, 56)
+        if pm:
+            img.setPixmap(pm.scaled(100, 56, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+        lay.addWidget(img)
+        col = QVBoxLayout(); col.setSpacing(3)
+        col.addWidget(QLabel(f"<b>{h.label}</b>  <span style='color:{MUTED}'>@ {fmt_short(h.time)}</span>"))
+        bar = QProgressBar(); bar.setRange(0, 100); bar.setValue(int(h.score * 100)); bar.setTextVisible(False)
+        col.addWidget(bar)
+        col.addWidget(muted(f"Intensity {int(h.score * 100)} · {h.end - h.start:.1f}s", False))
+        lay.addLayout(col, 1)
+
+
+class HighlightsPanel(Panel):
+    title, subtitle = "Highlights", "Finds gunfights, explosions and callouts by listening to the game audio."
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.results: dict[str, list] = {}
+        f = QFormLayout(); f.setVerticalSpacing(8)
+        self.count = QSpinBox(); self.count.setRange(1, 60); self.count.setValue(12)
+        self.lead = QDoubleSpinBox(); self.lead.setRange(0.5, 30); self.lead.setValue(3.5); self.lead.setSuffix(" s")
+        self.tail = QDoubleSpinBox(); self.tail.setRange(0.5, 30); self.tail.setValue(2.0); self.tail.setSuffix(" s")
+        self.sens = SliderRow(0.3, 3.0, 0.1, 1.0, "{:.1f}×")
+        self.motion = QCheckBox("Also analyse on-screen motion (slower)")
+        f.addRow("Max moments", self.count); f.addRow("Lead-in", self.lead); f.addRow("Follow-through", self.tail)
+        f.addRow("Sensitivity", self.sens); f.addRow(self.motion)
+        self.lay.addLayout(f)
+        self.btn = text_button("Find highlights", "bolt", lambda: self.scan(), "accent"); self.lay.addWidget(self.btn)
+        self.prog = QProgressBar(); self.prog.setVisible(False); self.lay.addWidget(self.prog)
+        self.list = QListWidget(); self.list.setSelectionMode(QAbstractItemView.ExtendedSelection); self.list.setMinimumHeight(260)
+        self.list.itemDoubleClicked.connect(self._preview)
+        self.lay.addWidget(self.list, 1)
+        r = QHBoxLayout()
+        r.addWidget(text_button("Add selected", "plus", lambda: self.add(False)))
+        r.addWidget(text_button("Add all", "plus", lambda: self.add(True)))
+        self.lay.addLayout(r)
+
+    def scan(self, path=None):
+        path = path or (self.win.panels["media"].selected_paths() or list(self.win.media))[:1]
+        path = path[0] if isinstance(path, list) else path
+        if not path:
+            self.win.toast("Import a recording first", "warn"); return
+        args = dict(max_count=self.count.value(), before=self.lead.value(), after=self.tail.value(),
+                    sensitivity=self.sens.value(), use_motion=self.motion.isChecked())
+        w = Worker(lambda w: engine.find_highlights(path, on_progress=lambda f: w.progress.emit(f, ""), **args))
+        w.progress.connect(lambda f, _: self.prog.setValue(int(f * 100)))
+        w.done.connect(lambda hs: self._done(path, hs))
+        w.failed.connect(lambda e: (self._busy(False), self.win.toast(e, "error")))
+        self.win.workers.append(w); self._busy(True, os.path.basename(path)); w.start()
+
+    def _busy(self, b, name=""):
+        self.btn.setEnabled(not b); self.btn.setText(f"Scanning {name}…" if b else "Find highlights")
+        self.prog.setVisible(b); self.prog.setValue(5)
+
+    def _done(self, path, hs):
+        self._busy(False)
+        self.results[path] = hs
+        self.list.clear()
+        for h in hs:
+            it = QListWidgetItem(); it.setData(Qt.UserRole, (path, h))
+            row = HighlightRow(h, self.win.assets.thumb_sync(path, h.time, 200))
+            it.setSizeHint(row.sizeHint() + QSize(0, 6))
+            self.list.addItem(it); self.list.setItemWidget(it, row)
+        self.win.monitor_markers(path)
+        self.win.toast(f"Found {len(hs)} moments" if hs else "No standout moments — raise Sensitivity", "ok" if hs else "warn")
+
+    def _preview(self, it):
+        path, h = it.data(Qt.UserRole)
+        self.win.open_in_source(path, h.start, (h.start, h.end), play=True)
+
+    def add(self, all_):
+        items = [self.list.item(i) for i in range(self.list.count())] if all_ else self.list.selectedItems()
+        clips = [Clip(p, round(h.start, 2), round(h.end, 2), label=h.label)
+                 for p, h in sorted((it.data(Qt.UserRole) for it in items), key=lambda x: x[1].time)]
+        if clips:
+            self.win.add_clips(clips, f"Add {len(clips)} highlight(s)"); self.win.timeline.canvas.zoom_to_fit()
+
+
+# ============================================================ AI Director
+SUGGESTIONS = [("30s TikTok of best kills", "Make a 30 second vertical TikTok of my best kills"),
+               ("Hype text on kills", "Add short hype text on every kill"),
+               ("Slow-mo the best play", "Find the single best moment and give it a smooth slow-mo ramp with a punch-in"),
+               ("Sync cuts to music", "Sync the cuts to the music beat and add a subtle beat pulse"),
+               ("Cut the boring parts", "Watch the clips and cut anything boring — menus, walking, reloading"),
+               ("60s Short + captions", "Turn this into a 60s YouTube Short with captions")]
+
+
+class AIPanel(Panel):
+    title, subtitle = "AI Director", "Let AI build and polish your edit."
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.assistant = None
+        self.worker = None
+        # ---- auto edit card
+        card = QWidget(); card.setObjectName("card"); cl = QVBoxLayout(card); cl.setContentsMargins(12, 12, 12, 12)
+        hh = QHBoxLayout(); ic = QLabel(); ic.setPixmap(icons.pixmap("wand", 18, ACCENT)); hh.addWidget(ic)
+        t = QLabel("Auto Edit"); t.setObjectName("h2"); hh.addWidget(t); b = QLabel("OFFLINE · FREE"); b.setObjectName("badge")
+        hh.addStretch(); hh.addWidget(b); cl.addLayout(hh)
+        cl.addWidget(muted("Finds your best moments and cuts a finished video — zooms, slow-mo, text, beat sync."))
+        cl.addWidget(section("Style"))
+        self.style = Chips([(k, k) for k in autoedit.STYLES], "Hype"); cl.addWidget(self.style)
+        self.style_desc = muted(autoedit.STYLES["Hype"]); cl.addWidget(self.style_desc)
+        self.style.changed.connect(lambda v: self.style_desc.setText(autoedit.STYLES[v]))
+        cl.addWidget(section("Length"))
+        self.length = Chips([("15s", 15), ("30s", 30), ("45s", 45), ("60s", 60), ("90s", 90), ("3m", 180)], 30)
+        cl.addWidget(self.length)
+        cl.addWidget(section("Format"))
+        self.fmt = QComboBox()
+        for k, pr in PRESETS.items():
+            self.fmt.addItem(pr.label, k)
+        self.fmt.setCurrentIndex(self.fmt.findData("vert_blur")); cl.addWidget(self.fmt)
+        self.fmt.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon); self.fmt.setMinimumContentsLength(12)
+        self.use_caps = QCheckBox("Add captions"); self.use_caps.setToolTip("Uses transcripts from the Captions panel")
+        cl.addWidget(self.use_caps)
+        cl.addWidget(muted("Uses all imported recordings, or just the ones selected in Media. Music from the Audio panel is beat-synced."))
+        self.gen = text_button("Generate edit", "sparkles", self.auto, "accent"); cl.addWidget(self.gen)
+        self.aprog = QProgressBar(); self.aprog.setVisible(False); cl.addWidget(self.aprog)
+        self.astat = muted(""); cl.addWidget(self.astat)
+        cl.addStretch()
+
+        # ---- Claude chat card
+        card2 = QWidget(); card2.setObjectName("card"); c2 = QVBoxLayout(card2); c2.setContentsMargins(12, 12, 12, 12)
+        hh = QHBoxLayout(); ic = QLabel(); ic.setPixmap(icons.pixmap("chat", 18, "#B197FC")); hh.addWidget(ic)
+        t = QLabel("Conversation"); t.setObjectName("h2"); hh.addWidget(t); hh.addStretch()
+        hh.addWidget(icon_button("plus", "New conversation", self.new_chat, size=16))
+        c2.addLayout(hh)
+        self.nokey = QWidget(); nk = QVBoxLayout(self.nokey); nk.setContentsMargins(0, 0, 0, 0)
+        nk.addWidget(muted("Chat with Claude to edit by describing what you want. It can watch your footage, "
+                           "find kills, cut, zoom, add text, captions and music sync. Needs an Anthropic API key "
+                           "(billed per use by Anthropic)."))
+        nk.addWidget(text_button("Add API key…", "settings", win.open_settings))
+        c2.addWidget(self.nokey)
+        self.chat = QTextBrowser(); self.chat.setOpenExternalLinks(True); self.chat.setMinimumHeight(200)
+        c2.addWidget(self.chat, 1)
+        self.sugg = QWidget(); sg = QGridLayout(self.sugg); sg.setContentsMargins(0, 0, 0, 0); sg.setSpacing(6)
+        for k, (lab, full) in enumerate(SUGGESTIONS):
+            b = QPushButton(lab); b.setObjectName("chip"); b.setCursor(Qt.PointingHandCursor); b.setToolTip(full)
+            b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            b.clicked.connect(lambda _=False, s=full: self.send(s)); sg.addWidget(b, k // 2, k % 2)
+        c2.addWidget(self.sugg)
+        self.input = QPlainTextEdit(); self.input.setPlaceholderText("Describe your edit…  (Enter to send)")
+        self.input.setFixedHeight(64); self.input.installEventFilter(self)
+        c2.addWidget(self.input)
+        r = QHBoxLayout(); self.status = muted("", False); r.addWidget(self.status, 1)
+        self.sendb = text_button("Send", "send", lambda: self.send(), "accent"); r.addWidget(self.sendb)
+        c2.addLayout(r)
+        from PySide6.QtWidgets import QTabWidget
+        self.tabs = QTabWidget()
+        self.tabs.addTab(card, icons.icon("wand"), "Auto Edit")
+        self.tabs.addTab(card2, icons.icon("chat"), "Ask Claude")
+        self.lay.addWidget(self.tabs, 1)
+        self.refresh()
+        self._bubble("assistant", "Hey! Tell me what kind of video you want — e.g. <i>“30-second TikTok of my best "
+                                  "kills with captions”</i> — and I'll cut it on the timeline. Every AI edit is one undo step.")
+
+    def refresh(self):
+        has = bool(self.win.settings.get("api_key"))
+        self.nokey.setVisible(not has)
+        for w in (self.chat, self.sugg, self.input, self.sendb):
+            w.setVisible(has)
+
+    def eventFilter(self, obj, e):
+        if obj is self.input and e.type() == e.Type.KeyPress and e.key() in (Qt.Key_Return, Qt.Key_Enter) \
+                and not (e.modifiers() & Qt.ShiftModifier):
+            self.send(); return True
+        return super().eventFilter(obj, e)
+
+    # ---- offline
+    def auto(self):
+        w = self.win
+        srcs = w.panels["media"].selected_paths() or list(w.media)
+        if not srcs:
+            w.toast("Import some gameplay first", "warn"); return
+        p = w.project
+        args = dict(target=float(self.length.value() or 30), preset=self.fmt.currentData(), style=self.style.value() or "Hype",
+                    music_path=p.music_path, music_start=p.music_start, captions=self.use_caps.isChecked(),
+                    transcripts=dict(p.transcripts))
+        job = Worker(lambda wk: autoedit.auto_edit(srcs, on_progress=lambda f, m: wk.progress.emit(f, m), **args))
+        job.progress.connect(lambda f, m: (self.aprog.setValue(int(f * 100)), self.astat.setText(m)))
+        job.done.connect(self._auto_done)
+        job.failed.connect(lambda e: (self._abusy(False), w.toast(e, "error")))
+        w.workers.append(job); self._abusy(True); job.start()
+
+    def _abusy(self, b):
+        self.gen.setEnabled(not b); self.aprog.setVisible(b); self.aprog.setValue(3)
+        if not b:
+            self.astat.setText("")
+
+    def _auto_done(self, newp):
+        self._abusy(False)
+        p = self.win.project
+        newp.overlays, newp.transcripts = p.overlays, p.transcripts
+        newp.encoder, newp.quality, newp.loudness = p.encoder, p.quality, p.loudness
+        if not self.use_caps.isChecked():
+            newp.captions = p.captions
+        self.win.replace_project(newp, f"Auto Edit ({self.style.value()})")
+        self.win.toast(f"Auto Edit built {len(newp.clips)} clips · {fmt_short(newp.total_length())}", "ai", 4500)
+
+    # ---- Claude
+    def new_chat(self):
+        if self.assistant:
+            self.assistant.reset()
+        self.chat.clear(); self._bubble("assistant", "New conversation. What should we make?")
+
+    def _bubble(self, who, text):
+        if who == "user":
+            h = (f"<table width='100%' cellpadding='0'><tr><td width='18%'></td><td style='background:#2A1C22;"
+                 f"border-radius:10px;padding:8px 10px;'>{html.escape(text)}</td></tr></table>")
+        elif who == "tool":
+            h = f"<div style='color:{MUTED};font-size:8pt;margin:2px 4px;'>⚙ {html.escape(text)}</div>"
+        else:
+            body = text if text.startswith("Hey!") or text.startswith("New conv") else html.escape(text).replace("\n", "<br>")
+            h = (f"<table width='100%' cellpadding='0'><tr><td style='background:#1F2230;border-radius:10px;"
+                 f"padding:8px 10px;'><span style='color:#B197FC;font-weight:700'>Claude</span><br>{body}</td>"
+                 f"<td width='12%'></td></tr></table>")
+        self.chat.append(h)
+        self.chat.moveCursor(QTextCursor.End)
+
+    def send(self, text=None):
+        text = (text or self.input.toPlainText()).strip()
+        if not text or self.worker:
+            return
+        key = self.win.settings.get("api_key")
+        if not key:
+            self.win.open_settings(); return
+        model = self.win.settings.get("ai_model", ai.DEFAULT_MODEL)
+        if self.assistant is None or self.assistant.model != model:
+            try:
+                self.assistant = ai.Assistant(key, model)
+            except Exception as e:
+                self.win.toast(f"Couldn't start Claude: {e}", "error"); return
+        self.input.clear(); self._bubble("user", text)
+        media = list(self.win.media)
+        snapshot = self.win.project
+        wm = self.win.settings.get("whisper_model", "base")
+
+        def job(wk):
+            return self.assistant.ask(text, snapshot, media, wm,
+                                      on_event=lambda k, t: wk.progress.emit(0.0, f"{k}|{t}"),
+                                      should_cancel=lambda: wk.cancel)
+        self.worker = Worker(job)
+        self.worker.progress.connect(self._event)
+        self.worker.done.connect(lambda r: self._done(text, r))
+        self.worker.failed.connect(self._failed)
+        self.win.set_ai_busy(True)
+        self.sendb.setText("Stop"); self.sendb.clicked.disconnect(); self.sendb.clicked.connect(self._stop)
+        self.status.setText("Thinking…")
+        self.worker.start()
+
+    def _stop(self):
+        if self.worker:
+            self.worker.cancel = True; self.status.setText("Stopping after this step…")
+
+    def _event(self, _, s):
+        kind, _, t = s.partition("|")
+        if kind == "tool":
+            nice = t.replace("_", " ")
+            self._bubble("tool", nice); self.status.setText(f"Using {nice}…")
+        else:
+            self.status.setText(t)
+
+    def _reset_send(self):
+        self.worker = None
+        self.win.set_ai_busy(False)
+        self.sendb.setText("Send"); self.sendb.clicked.disconnect(); self.sendb.clicked.connect(lambda: self.send())
+        self.status.setText("")
+
+    def _done(self, prompt, result):
+        newp, reply, changed = result
+        self._reset_send()
+        self._bubble("assistant", reply)
+        if changed:
+            self.win.replace_project(newp, "AI: " + prompt[:40])
+            self.win.toast("Claude updated your edit — Ctrl+Z to undo", "ai", 4500)
+
+    def _failed(self, msg):
+        self._reset_send()
+        low = msg.lower()
+        if "authentication" in low or "401" in low or "api key" in low:
+            msg = "Your API key was rejected. Check it in Settings."
+        elif "cancel" in low:
+            msg = "Stopped."
+        self._bubble("assistant", f"⚠ {msg[:400]}")
+
+
+# ============================================================ Captions
+class CaptionsPanel(Panel):
+    title, subtitle = "Captions", "Speech-to-text runs on your PC — nothing is uploaded."
+
+    def __init__(self, win):
+        super().__init__(win)
+        self._loading = False
+        if not captions.available():
+            self.lay.addWidget(muted("Speech-to-text isn't available in this build."))
+        f = QFormLayout(); f.setVerticalSpacing(8)
+        self.model = QComboBox()
+        for k, d in captions.MODELS.items():
+            self.model.addItem(f"{k.title()} — {d}", k)
+        self.model.setCurrentIndex(max(0, self.model.findData(win.settings.get("whisper_model", "base"))))
+        self.model.currentIndexChanged.connect(lambda: win.settings.update(whisper_model=self.model.currentData()))
+        f.addRow("Accuracy", self.model)
+        self.lay.addLayout(f)
+        self.btn = text_button("Generate captions", "captions", lambda: self.transcribe(), "accent")
+        self.lay.addWidget(self.btn)
+        self.prog = QProgressBar(); self.prog.setVisible(False); self.lay.addWidget(self.prog)
+        self.pstat = muted(""); self.lay.addWidget(self.pstat)
+        self.lay.addWidget(hline())
+        self.enabled = QCheckBox("Show captions"); self.lay.addWidget(self.enabled)
+        self.lay.addWidget(section("Style"))
+        self.style = Chips([(k, k) for k in CAPTION_STYLES], "Hype"); self.lay.addWidget(self.style)
+        g = QFormLayout(); g.setVerticalSpacing(8)
+        self.font_ = QComboBox(); self.font_.addItems(list(FONTS))
+        self.size = SliderRow(3, 12, 0.5, 7.5, "{:.1f}")
+        self.color = ColorButton("#FFFFFF", "Text colour"); self.hi = ColorButton("#FFE14D", "Highlight colour")
+        self.outline = ColorButton("#000000", "Outline colour")
+        cr = QHBoxLayout(); cr.addWidget(self.color); cr.addWidget(muted("word", False)); cr.addWidget(self.hi)
+        cr.addWidget(muted("outline", False)); cr.addWidget(self.outline); cr.addStretch()
+        self.words = QSpinBox(); self.words.setRange(1, 10)
+        self.upper = QCheckBox("UPPERCASE"); self.box = QCheckBox("Background box"); self.pop = QCheckBox("Pop current word")
+        self.pos = SliderRow(0.1, 0.92, 0.01, 0.72, "{:.0%}")
+        g.addRow("Font", self.font_); g.addRow("Size", self.size); g.addRow("Colours", cr)
+        g.addRow("Words per line", self.words); g.addRow("Height", self.pos)
+        g.addRow("", self.upper); g.addRow("", self.box); g.addRow("", self.pop)
+        self.lay.addLayout(g)
+        self.lay.addWidget(section("Transcript  ·  double-click a line to fix it"))
+        self.lines = QListWidget(); self.lines.setMinimumHeight(180)
+        self.lines.itemDoubleClicked.connect(self._edit_line)
+        self.lay.addWidget(self.lines, 1)
+        for w in (self.enabled, self.upper, self.box, self.pop):
+            w.toggled.connect(self._apply)
+        self.font_.currentIndexChanged.connect(self._apply); self.words.valueChanged.connect(self._apply)
+        for w in (self.size, self.pos):
+            w.valueChanged.connect(self._apply)
+        for w in (self.color, self.hi, self.outline):
+            w.changed.connect(self._apply)
+        self.style.changed.connect(self._style)
+
+    def refresh(self):
+        cap = self.p.captions
+        self._loading = True
+        self.enabled.setChecked(cap.enabled); self.style.set_value(cap.style); self.font_.setCurrentText(cap.font)
+        self.size.setValue(cap.size); self.color.set_color(cap.color); self.hi.set_color(cap.highlight)
+        self.outline.set_color(cap.outline); self.words.setValue(cap.words); self.upper.setChecked(cap.uppercase)
+        self.box.setChecked(cap.box); self.pop.setChecked(cap.pop); self.pos.setValue(cap.position)
+        self._loading = False
+        self.lines.clear()
+        for path, words in self.p.transcripts.items():
+            hdr = QListWidgetItem(os.path.basename(path)); hdr.setFlags(Qt.NoItemFlags); self.lines.addItem(hdr)
+            cur = []
+            for w in words + [None]:
+                if w is None or (cur and (w[0] - cur[-1][1] > 0.7 or len(cur) >= 10)):
+                    if cur:
+                        it = QListWidgetItem(f"{fmt_short(cur[0][0])}   " + " ".join(x[2] for x in cur))
+                        it.setData(Qt.UserRole, (path, cur[0][0], cur[-1][1])); self.lines.addItem(it)
+                    cur = []
+                if w is not None:
+                    cur.append(w)
+
+    def _style(self, name):
+        self.p.captions.apply_style(name)
+        self.win.commit("Caption style"); self.refresh(); self.win.refresh_view()
+
+    def _apply(self, *_):
+        if self._loading:
+            return
+        c = self.p.captions
+        c.enabled = self.enabled.isChecked(); c.font = self.font_.currentText(); c.size = self.size.value()
+        c.color, c.highlight, c.outline = self.color.color, self.hi.color, self.outline.color
+        c.words = self.words.value(); c.uppercase = self.upper.isChecked(); c.box = self.box.isChecked()
+        c.pop = self.pop.isChecked(); c.position = self.pos.value()
+        self.win.commit_later("Caption settings"); self.win.refresh_view()
+
+    def transcribe(self, paths=None):
+        if not captions.available():
+            self.win.toast("Speech-to-text isn't available in this build", "error"); return
+        paths = paths or sorted({c.path for c in self.p.clips}) or list(self.win.media)
+        if not paths:
+            self.win.toast("Add clips to the timeline first", "warn"); return
+        model = self.model.currentData()
+
+        def job(wk):
+            out = {}
+            for k, pth in enumerate(paths):
+                out[pth] = captions.transcribe(pth, model, on_progress=lambda f, m, k=k: wk.progress.emit(
+                    (k + f) / len(paths), f"{os.path.basename(pth)}: {m}"))
+            return out
+        w = Worker(job)
+        w.progress.connect(lambda f, m: (self.prog.setValue(int(f * 100)), self.pstat.setText(m)))
+        w.done.connect(self._done)
+        w.failed.connect(lambda e: (self._busy(False), self.win.toast(f"Transcription failed: {e}", "error", 6000)))
+        self.win.workers.append(w); self._busy(True); w.start()
+
+    def _busy(self, b):
+        self.btn.setEnabled(not b); self.prog.setVisible(b); self.prog.setValue(2)
+        self.btn.setText("Transcribing…" if b else "Generate captions")
+        if not b:
+            self.pstat.setText("")
+
+    def _done(self, res):
+        self._busy(False)
+        n = sum(len(v) for v in res.values())
+        self.p.transcripts.update(res)
+        self.p.captions.enabled = True
+        self.win.commit("Generate captions"); self.refresh(); self.win.refresh_view()
+        self.win.toast(f"Captions ready — {n} words" if n else "No speech found", "ok" if n else "warn")
+
+    def _edit_line(self, it):
+        data = it.data(Qt.UserRole)
+        if not data:
+            return
+        path, s, e = data
+        words = self.p.transcripts[path]
+        idx = [i for i, w in enumerate(words) if s <= w[0] <= e]
+        from PySide6.QtWidgets import QInputDialog
+        old = " ".join(words[i][2] for i in idx)
+        new, ok = QInputDialog.getText(self, "Fix caption", "Text:", text=old)
+        if not ok or new.strip() == old:
+            return
+        toks = new.split()
+        if not toks:
+            for i in reversed(idx):
+                words.pop(i)
+        else:
+            t0, t1 = words[idx[0]][0], words[idx[-1]][1]
+            step = (t1 - t0) / len(toks)
+            new_words = [[round(t0 + k * step, 3), round(t0 + (k + 1) * step, 3), tok] for k, tok in enumerate(toks)]
+            words[idx[0]:idx[-1] + 1] = new_words
+        self.win.commit("Edit caption"); self.refresh(); self.win.refresh_view()
+
+
+# ============================================================ Audio
+class AudioPanel(Panel):
+    title, subtitle = "Audio & Music", "Background music, beat sync and loudness."
+
+    def __init__(self, win):
+        super().__init__(win)
+        self._loading = False
+        self.lay.addWidget(section("Music"))
+        r = QHBoxLayout()
+        self.name = QLabel("No music"); self.name.setWordWrap(True); r.addWidget(self.name, 1)
+        r.addWidget(text_button("Choose…", "music", self.choose))
+        r.addWidget(icon_button("close", "Remove music", self.clear, size=16))
+        self.lay.addLayout(r)
+        self.bpm = muted(""); self.lay.addWidget(self.bpm)
+        f = QFormLayout(); f.setVerticalSpacing(8)
+        self.vol = SliderRow(0, 1.5, 0.01, 0.35, "{:.0%}")
+        self.start = QDoubleSpinBox(); self.start.setRange(0, 3600); self.start.setSuffix(" s"); self.start.setSingleStep(0.5)
+        self.duck = QCheckBox("Auto-duck under loud gameplay")
+        f.addRow("Volume", self.vol); f.addRow("Start song at", self.start); f.addRow("", self.duck)
+        self.lay.addLayout(f)
+        self.lay.addWidget(section("Beat sync"))
+        self.pulse = SliderRow(0, 0.12, 0.005, 0.0, "{:.1%}")
+        g = QFormLayout(); g.addRow("Zoom pulse on beat", self.pulse); self.lay.addLayout(g)
+        self.snap = text_button("Snap cuts to beats", "beat", self.snap_cuts); self.lay.addWidget(self.snap)
+        self.lay.addWidget(muted("Moves each cut (by up to 0.6 s) so it lands exactly on a beat."))
+        self.lay.addWidget(section("Mastering"))
+        self.loud = QCheckBox("Normalize loudness to −14 LUFS (YouTube/TikTok)"); self.lay.addWidget(self.loud)
+        self.lay.addStretch()
+        self.vol.valueChanged.connect(self._apply); self.pulse.valueChanged.connect(self._apply)
+        self.start.valueChanged.connect(self._apply); self.duck.toggled.connect(self._apply); self.loud.toggled.connect(self._apply)
+
+    def refresh(self):
+        p = self.p
+        self._loading = True
+        self.name.setText(os.path.basename(p.music_path) if p.music_path else "No music")
+        self.vol.setValue(p.music_volume); self.start.setValue(p.music_start); self.duck.setChecked(p.music_duck)
+        self.pulse.setValue(p.beat_pulse); self.loud.setChecked(p.loudness)
+        for w in (self.vol, self.start, self.duck, self.pulse, self.snap):
+            w.setEnabled(bool(p.music_path))
+        self._loading = False
+        self._detect()
+
+    def _detect(self):
+        path = self.p.music_path
+        if not path:
+            self.bpm.setText(""); self.win.set_beats([]); return
+        self.bpm.setText("Detecting tempo…")
+        w = Worker(lambda wk: (beats.detect_beats(path), beats.timeline_beats(self.p)))
+        w.done.connect(lambda r: (self.bpm.setText(f"{r[0][0]:.0f} BPM · {len(r[0][1])} beats"), self.win.set_beats(r[1])))
+        w.failed.connect(lambda e: self.bpm.setText("Couldn't read tempo"))
+        self.win.workers.append(w); w.start()
+
+    def choose(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Background music", self.win.settings.get("last_dir", ""), AUDIO_FILTER)
+        if f:
+            self.p.music_path = f
+            self.win.commit("Add music"); self.refresh(); self.win.refresh_view()
+
+    def clear(self):
+        self.p.music_path = ""; self.p.beat_pulse = 0.0
+        self.win.commit("Remove music"); self.refresh(); self.win.refresh_view()
+
+    def _apply(self, *_):
+        if self._loading:
+            return
+        p = self.p
+        p.music_volume = self.vol.value(); p.music_start = self.start.value(); p.music_duck = self.duck.isChecked()
+        p.beat_pulse = self.pulse.value(); p.loudness = self.loud.isChecked()
+        self.win.commit_later("Audio settings")
+        if self.sender() is self.start:
+            QTimer.singleShot(300, self._detect)
+
+    def snap_cuts(self):
+        n = beats.snap_cuts_to_beats(self.p)
+        self.win.commit("Snap to beats"); self.win.refresh_view(); self._detect()
+        self.win.toast(f"Moved {n} cut(s) onto the beat" if n else "Cuts were already on the beat (or too far)", "ok")
+
+
+# ============================================================ Overlays
+class OverlaysPanel(Panel):
+    title, subtitle = "Overlays", "Logos, stickers, watermarks and picture-in-picture."
+
+    def __init__(self, win):
+        super().__init__(win)
+        self._loading = False
+        r = QHBoxLayout()
+        r.addWidget(text_button("Image / logo", "image", lambda: self.add(False)))
+        r.addWidget(text_button("Video (PiP)", "pip", lambda: self.add(True)))
+        self.lay.addLayout(r)
+        self.list = QListWidget(); self.list.setFixedHeight(150)
+        self.list.currentRowChanged.connect(self._select)
+        self.lay.addWidget(self.list)
+        self.form = QWidget(); f = QFormLayout(self.form); f.setContentsMargins(0, 0, 0, 0); f.setVerticalSpacing(8)
+        self.start = QDoubleSpinBox(); self.end = QDoubleSpinBox()
+        for s in (self.start, self.end):
+            s.setRange(0, 36000); s.setSuffix(" s"); s.setSingleStep(0.5)
+        self.x = SliderRow(0, 1, 0.01, 0.85, "{:.0%}"); self.y = SliderRow(0, 1, 0.01, 0.15, "{:.0%}")
+        self.scale = SliderRow(0.03, 1.0, 0.01, 0.2, "{:.0%}"); self.op = SliderRow(0.05, 1.0, 0.01, 1.0, "{:.0%}")
+        self.fade = QDoubleSpinBox(); self.fade.setRange(0, 3); self.fade.setSuffix(" s"); self.fade.setSingleStep(0.1)
+        self.src = QDoubleSpinBox(); self.src.setRange(0, 36000); self.src.setSuffix(" s")
+        corners = QHBoxLayout()
+        for lab, (cx, cy) in [("↖", (0.14, 0.1)), ("↗", (0.86, 0.1)), ("↙", (0.14, 0.9)), ("↘", (0.86, 0.9)), ("•", (0.5, 0.5))]:
+            b = QPushButton(lab); b.setFixedWidth(34); b.clicked.connect(lambda _=False, cx=cx, cy=cy: self._corner(cx, cy))
+            corners.addWidget(b)
+        corners.addStretch()
+        f.addRow("Starts", self.start); f.addRow("Ends", self.end); f.addRow("Snap to", corners)
+        f.addRow("Left ↔ right", self.x); f.addRow("Top ↕ bottom", self.y); f.addRow("Size", self.scale)
+        f.addRow("Opacity", self.op); f.addRow("Fade", self.fade); f.addRow("Video from", self.src)
+        whole = text_button("Whole video", "fit", self._whole); dl = text_button("Delete", "trash", self.delete)
+        rr = QHBoxLayout(); rr.addWidget(whole); rr.addWidget(dl); f.addRow(rr)
+        self.lay.addWidget(self.form); self.lay.addStretch()
+        for w in (self.start, self.end, self.fade, self.src):
+            w.valueChanged.connect(self._apply)
+        for w in (self.x, self.y, self.scale, self.op):
+            w.valueChanged.connect(self._apply)
+
+    def refresh(self):
+        row = self.list.currentRow()
+        self.list.blockSignals(True); self.list.clear()
+        for o in self.p.overlays:
+            it = QListWidgetItem(icons.icon("pip" if o.is_video else "image"),
+                                 f"{o.name or os.path.basename(o.path)}   {fmt_short(o.start)}–{fmt_short(o.end)}")
+            self.list.addItem(it)
+        self.list.blockSignals(False)
+        if self.p.overlays:
+            self.list.setCurrentRow(min(max(row, 0), len(self.p.overlays) - 1))
+        self._select(self.list.currentRow())
+
+    def select(self, j):
+        self.list.setCurrentRow(j)
+
+    def _cur(self):
+        j = self.list.currentRow()
+        return self.p.overlays[j] if 0 <= j < len(self.p.overlays) else None
+
+    def _select(self, j):
+        o = self._cur()
+        self.form.setEnabled(o is not None)
+        if not o:
+            return
+        self._loading = True
+        self.start.setValue(o.start); self.end.setValue(o.end); self.x.setValue(o.x); self.y.setValue(o.y)
+        self.scale.setValue(o.scale); self.op.setValue(o.opacity); self.fade.setValue(o.fade); self.src.setValue(o.src_start)
+        self.src.setEnabled(o.is_video)
+        self._loading = False
+        self.win.timeline.canvas.ov_sel = j; self.win.timeline.canvas.update()
+
+    def add(self, video):
+        f, _ = QFileDialog.getOpenFileName(self, "Add overlay", self.win.settings.get("last_dir", ""),
+                                           VIDEO_FILTER if video else IMAGE_FILTER)
+        if not f:
+            return
+        t = self.win.timeline.canvas.playhead
+        total = max(self.p.total_length(), t + 3)
+        o = Overlay(f, round(t, 2), round(min(total, t + 5), 2) if video else round(total, 2),
+                    x=0.76 if video else 0.86, y=0.26 if video else 0.1, scale=0.38 if video else 0.18,
+                    name=os.path.basename(f))
+        if not video and t < 0.1:
+            o.start, o.end = 0.0, round(total, 2)
+        self.p.overlays.append(o)
+        self.win.commit("Add overlay"); self.refresh(); self.list.setCurrentRow(len(self.p.overlays) - 1)
+        self.win.refresh_view()
+
+    def _corner(self, cx, cy):
+        self.x.setValue(cx); self.y.setValue(cy); self._apply()
+
+    def _whole(self):
+        o = self._cur()
+        if o:
+            o.start, o.end = 0.0, round(self.p.total_length(), 2)
+            self.win.commit("Overlay length"); self.refresh(); self.win.refresh_view()
+
+    def _apply(self, *_):
+        o = self._cur()
+        if self._loading or not o:
+            return
+        o.start = self.start.value(); o.end = max(o.start + 0.1, self.end.value())
+        o.x, o.y, o.scale, o.opacity = self.x.value(), self.y.value(), self.scale.value(), self.op.value()
+        o.fade, o.src_start = self.fade.value(), self.src.value()
+        self.win.commit_later("Edit overlay"); self.win.refresh_view(light=True)
+
+    def delete(self):
+        j = self.list.currentRow()
+        if 0 <= j < len(self.p.overlays):
+            self.p.overlays.pop(j)
+            self.win.commit("Delete overlay"); self.refresh(); self.win.refresh_view()

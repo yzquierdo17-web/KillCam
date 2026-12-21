@@ -10,8 +10,13 @@ from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 from PySide6.QtWidgets import (QGraphicsView, QGraphicsScene, QGraphicsRectItem, QGraphicsItem, QWidget,
                                QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QSlider, QButtonGroup)
 
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import QGraphicsPixmapItem
+
+from . import icons, engine
 from .engine import PRESETS, Project, TextStyle, FONTS
 from .theme import C, fmt_tc
+from PySide6.QtCore import QSize
 
 _QT_FONT = {"Impact": "Impact", "Bahnschrift": "Bahnschrift", "Arial Black": "Arial Black",
             "Segoe UI Bold": "Segoe UI", "Arial Bold": "Arial"}
@@ -68,6 +73,57 @@ class TextOverlay(QGraphicsItem):
         p.setPen(Qt.NoPen); p.setBrush(QColor(s.color)); p.drawPath(path)
 
 
+class CaptionOverlay(QGraphicsItem):
+    """Live preview of TikTok-style captions with the current word highlighted."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.canvas = QRectF(0, 0, 1920, 1080)
+        self.words, self.k, self.cap = None, 0, None
+        self.setZValue(12)
+
+    def boundingRect(self):
+        return self.canvas
+
+    def set(self, words, k, cap, canvas):
+        self.prepareGeometryChange()
+        self.words, self.k, self.cap, self.canvas = words, k, cap, canvas
+        self.update()
+
+    def paint(self, p: QPainter, *_):
+        if not self.words or not self.cap:
+            return
+        cap = self.cap
+        W, H = self.canvas.width(), self.canvas.height()
+        size = max(6.0, min(W, H) * cap.size / 100 * 1.05)
+        f = QFont(_QT_FONT.get(cap.font, "Arial")); f.setPixelSize(int(size))
+        if cap.font != "Impact":
+            f.setBold(True)
+        toks = [(w[2].upper() if cap.uppercase else w[2]) for w in self.words]
+        paths, x = [], 0.0
+        space = size * 0.28
+        for j, t in enumerate(toks):
+            path = QPainterPath(); path.addText(x, 0, f, t)
+            paths.append(path); x = path.boundingRect().right() + space
+        total = x - space
+        y0 = self.canvas.top() + H * cap.position
+        dx = self.canvas.left() + (W - total) / 2
+        p.setRenderHint(QPainter.Antialiasing)
+        if cap.box:
+            r = QRectF(dx - size * 0.35, y0 - size * 0.85, total + size * 0.7, size * 1.25)
+            p.setPen(Qt.NoPen); p.setBrush(QColor(0, 0, 0, 160)); p.drawRoundedRect(r, 6, 6)
+        for j, path in enumerate(paths):
+            pp = path.translated(dx, y0 - size * 0.1)
+            if j == self.k and cap.pop:
+                c = pp.boundingRect().center()
+                from PySide6.QtGui import QTransform
+                pp = QTransform().translate(c.x(), c.y()).scale(1.08, 1.08).translate(-c.x(), -c.y()).map(pp)
+            if not cap.box:
+                p.setPen(QPen(QColor(cap.outline), max(2.0, size / 10) * 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.setBrush(Qt.NoBrush); p.drawPath(pp)
+            p.setPen(Qt.NoPen); p.setBrush(QColor(cap.highlight if j == self.k else cap.color)); p.drawPath(pp)
+
+
 class GuideOverlay(QGraphicsItem):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -116,7 +172,10 @@ class MonitorView(QGraphicsView):
         self.video = QGraphicsVideoItem(self.disp)
         self.video.setAspectRatioMode(Qt.IgnoreAspectRatio)
         self.text = TextOverlay(self.frame)
+        self.caption = CaptionOverlay(self.frame)
         self.guide = GuideOverlay(self.frame)
+        self.ov_items: dict[int, QGraphicsPixmapItem] = {}
+        self._ov_pm: dict[str, QPixmap] = {}
 
         self.src_aspect = 16 / 9
         self.canvas_aspect = 16 / 9
@@ -173,7 +232,34 @@ class MonitorView(QGraphicsView):
         zr = QRectF(disp.left() - dw * (z - 1) * self.zx, disp.top() - dh * (z - 1) * self.zy, dw * z, dh * z)
         self.video.setPos(zr.topLeft()); self.video.setSize(zr.size())
         self.text.set(self.text_style, canvas)
+        self.caption.canvas = canvas
         self.guide.set(canvas)
+
+    def show_overlays(self, project, t):
+        canvas = self.frame.rect()
+        live = set()
+        for j, o in enumerate(project.overlays):
+            if not (o.start <= t < o.end) or not os.path.exists(o.path):
+                continue
+            key = o.path if not o.is_video else f"{o.path}@{round(o.src_start + t - o.start)}"
+            pm = self._ov_pm.get(key)
+            if pm is None:
+                pm = QPixmap(o.path) if not o.is_video else QPixmap(engine.thumbnail(o.path, o.src_start + t - o.start, 480))
+                self._ov_pm[key] = pm
+            if pm.isNull():
+                continue
+            it = self.ov_items.get(j)
+            if it is None:
+                it = QGraphicsPixmapItem(self.frame); it.setZValue(8); it.setTransformationMode(Qt.SmoothTransformation)
+                self.ov_items[j] = it
+            w = canvas.width() * o.scale
+            sc = w / pm.width()
+            it.setPixmap(pm); it.setScale(sc); it.setOpacity(o.opacity)
+            it.setPos(canvas.left() + canvas.width() * o.x - w / 2, canvas.top() + canvas.height() * o.y - pm.height() * sc / 2)
+            it.setVisible(True); live.add(j)
+        for j, it in list(self.ov_items.items()):
+            if j not in live:
+                it.setVisible(False)
 
     def resizeEvent(self, e):
         super().resizeEvent(e); self.relayout()
@@ -278,15 +364,17 @@ class Monitor(QWidget):
         self.dur_lbl = QLabel(" / 00:00:00:00"); self.dur_lbl.setObjectName("muted")
         tr.addWidget(self.tc); tr.addWidget(self.dur_lbl); tr.addStretch()
 
-        def tb(txt, tip, fn, name="transport"):
-            b = QPushButton(txt); b.setObjectName(name); b.setToolTip(tip); b.clicked.connect(fn); return b
-        tr.addWidget(tb("⏮", "Go to start (Home)", self.go_start))
-        tr.addWidget(tb("⟲", "Back 5 s (J)", lambda: self.step(-5)))
-        tr.addWidget(tb("◂", "Previous frame (←)", lambda: self.step(-1 / 60)))
-        self.play_btn = tb("▶", "Play / pause (Space)", self.toggle, "play"); tr.addWidget(self.play_btn)
-        tr.addWidget(tb("▸", "Next frame (→)", lambda: self.step(1 / 60)))
-        tr.addWidget(tb("⟳", "Forward 5 s (L)", lambda: self.step(5)))
-        tr.addWidget(tb("⏭", "Go to end (End)", self.go_end))
+        def tb(ic, tip, fn, name="ghost"):
+            b = QPushButton(); b.setObjectName(name); b.setToolTip(tip); b.clicked.connect(fn)
+            b.setIcon(icons.icon(ic, "#000000" if name == "play" else "#E8E9EF")); b.setIconSize(QSize(20, 20))
+            b.setCursor(Qt.PointingHandCursor); return b
+        tr.addWidget(tb("prev", "Go to start (Home)", self.go_start))
+        tr.addWidget(tb("back5", "Back 5 s (J)", lambda: self.step(-5)))
+        tr.addWidget(tb("frame_back", "Previous frame (←)", lambda: self.step(-1 / 60)))
+        self.play_btn = tb("play", "Play / pause (Space)", self.toggle, "play"); tr.addWidget(self.play_btn)
+        tr.addWidget(tb("frame_fwd", "Next frame (→)", lambda: self.step(1 / 60)))
+        tr.addWidget(tb("fwd5", "Forward 5 s (L)", lambda: self.step(5)))
+        tr.addWidget(tb("next", "Go to end (End)", self.go_end))
         tr.addStretch()
         self.btn_in = QPushButton("⟦ In"); self.btn_in.setToolTip("Mark In (I)"); self.btn_in.clicked.connect(self.set_in)
         self.btn_out = QPushButton("Out ⟧"); self.btn_out.setToolTip("Mark Out (O)"); self.btn_out.clicked.connect(self.set_out)
@@ -296,7 +384,7 @@ class Monitor(QWidget):
             tr.addWidget(b)
         self.vol = QSlider(Qt.Horizontal); self.vol.setRange(0, 100); self.vol.setValue(80); self.vol.setFixedWidth(80)
         self.vol.valueChanged.connect(lambda v: self.audio.setVolume(v / 100))
-        tr.addWidget(QLabel("🔊")); tr.addWidget(self.vol)
+        vl = QLabel(); vl.setPixmap(icons.pixmap("volume", 16, "#8B8E9C")); tr.addWidget(vl); tr.addWidget(self.vol)
 
         lay = QVBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(4)
         lay.addLayout(top); lay.addWidget(self.view, 1); lay.addWidget(self.bar); lay.addLayout(tr)
@@ -304,7 +392,7 @@ class Monitor(QWidget):
         self.player.positionChanged.connect(self._on_pos)
         self.player.mediaStatusChanged.connect(self._on_status)
         self.player.playbackStateChanged.connect(
-            lambda s: self.play_btn.setText("❚❚" if s == QMediaPlayer.PlayingState else "▶"))
+            lambda s: self.play_btn.setIcon(icons.icon("pause" if s == QMediaPlayer.PlayingState else "play", "#000000")))
         self.set_mode("program")
 
     # ------------------------------------------------ common
@@ -318,6 +406,9 @@ class Monitor(QWidget):
         if mode == "source":
             self.view.configure(canvas_aspect=self.view.src_aspect if self.src_path else 16 / 9, fit="pad",
                                 zoom=1.0, text=None, guides=False)
+            self.view.caption.set(None, 0, None, self.view.frame.rect())
+            for it in self.view.ov_items.values():
+                it.setVisible(False)
             self.title.setText(os.path.basename(self.src_path) if self.src_path else "No source loaded")
             if self.src_path:
                 self._load(self.src_path, self.bar.pos)
@@ -389,10 +480,18 @@ class Monitor(QWidget):
         c = self.project.clips[self.cur]
         if self.player.source().toLocalFile() != c.path:
             return
-        local = max(0.0, (t - c.start) / c.speed)
-        self.seq_t = self.offsets()[self.cur] + min(local, c.length)
+        local = min(c.src_to_local(max(t, c.start)), c.length)
+        self.seq_t = self.offsets()[self.cur] + local
         self.tc.setText(fmt_tc(self.seq_t, self.project.fps))
+        if c.ramp:
+            _, sp = c.local_to_src(local)
+            if abs(self.player.playbackRate() - sp) > 0.01:
+                self.player.setPlaybackRate(sp)
+        if c.keyframes:
+            z, x, y = c.zoom_at(local)
+            self.view.configure(zoom=z, zx=x, zy=y)
         self._update_text(local, c)
+        self._update_extras()
         self.programTime.emit(self.seq_t)
         if self._playing_program and t >= c.end - 0.02:
             self._next_clip()
@@ -472,10 +571,12 @@ class Monitor(QWidget):
         i, local = self.locate(t)
         c = self.project.clips[i]
         self.cur = i
-        self._apply_clip_look(i)
+        self._apply_clip_look(i, local)
         self._update_text(local, c)
-        self.player.setPlaybackRate(c.speed)
-        self._load(c.path, c.start + local * c.speed)
+        self._update_extras()
+        src, sp = c.local_to_src(local)
+        self.player.setPlaybackRate(sp)
+        self._load(c.path, src)
         if play and self._pending_seek is None:
             self.player.play()
 
@@ -488,12 +589,20 @@ class Monitor(QWidget):
             return
         self.seek_program(self.offsets()[nxt] + 1e-3, play=True)
 
-    def _apply_clip_look(self, i):
+    def _update_extras(self):
+        from . import captions as _cap
+        cap = self.project.captions
+        hit = _cap.line_at(self.project, self.seq_t, self.offsets()) if cap.enabled and self.project.transcripts else None
+        self.view.caption.set(hit[0] if hit else None, hit[1] if hit else 0, cap, self.view.frame.rect())
+        self.view.show_overlays(self.project, self.seq_t)
+
+    def _apply_clip_look(self, i, local=0.0):
         if self.mode != "program":
             return
         if 0 <= i < len(self.project.clips):
             c = self.project.clips[i]
-            self.view.configure(zoom=c.zoom, zx=c.zoom_x, zy=c.zoom_y)
+            z, x, y = c.zoom_at(local)
+            self.view.configure(zoom=z, zx=x, zy=y)
         else:
             self.view.configure(zoom=1.0, text=None)
 
