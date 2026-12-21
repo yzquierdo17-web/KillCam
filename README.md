@@ -1,4 +1,4 @@
-# Killcam 3.1 — Record, Edit & AI-Direct Your Gameplay (Windows)
+# Killcam 3.2 — Record, Edit & AI-Direct Your Gameplay (Windows)
 
 Turn hours of Warzone, BO6 or any other gameplay into finished edits for TikTok, Shorts, Reels and YouTube.
 
@@ -9,6 +9,18 @@ Turn hours of Warzone, BO6 or any other gameplay into finished edits for TikTok,
 - Uses the same Desktop Duplication capture as OBS, with NVIDIA, AMD or Intel GPU encoding at 30, 60 or 120 fps, at native resolution or 1440p, 1080p or 720p.
 - Game audio and your mic are recorded on separate tracks (Mix, Game and Mic). Highlights listen to the game track and captions transcribe only your voice.
 - A tray icon, a REC indicator and live audio meters show what's happening. Saved clips land in Media automatically, and full recordings get scanned for highlights.
+
+## 🎮 Game capture & auto sessions (3.2)
+- Detects the running game (CoD, Warzone, Delta Force, Valorant, Apex, Fortnite, CS2… or any fullscreen app; add your own .exe).
+- **Follow the game**: records the game's monitor, and crops to the game window when it's windowed.
+- **Auto-record full sessions**: starts when the game launches, stops when you quit; saved to `Videos\Killcam\<Game>\`.
+- **Best-moment clipping**: after a session Killcam reads the kill feed, medals and victory screens (DOUBLE/TRIPLE KILL, kill streaks, HEADSHOT, VICTORY/WINNER) plus gunfire audio, then saves each play as its own clip in `<session> - Highlights\`.
+- **Library**: sessions per game with their moments → Edit moments, Auto montage, Quick share (Discord <10 MB, Shorts 9:16, YouTube).
+
+## ⚡ Performance
+- Zero-copy GPU recording: Desktop Duplication → NVENC/AMF without copying frames through the CPU (auto-falls back).
+- Preview proxies: 1440p/4K, HEVC/AV1 and high-bitrate videos get a light 720p preview copy so playback and scrubbing are smooth. Exports always use the originals. Settings → Performance.
+- Hardware video decoding in the monitors; the preview pauses while you record.
 
 ## ✨ AI Director
 - **Auto Edit** (offline and free): pick a style (Hype, Cinematic or Clean), a length and a format, then press *Generate*. Killcam:

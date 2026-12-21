@@ -20,7 +20,7 @@ from .dialogs import ExportDialog, SettingsDialog, StartDialog
 from .engine import Clip, Project, TextStyle, PRESETS
 from .inspector import Inspector
 from .monitor import Monitor
-from .panels import MediaPanel, HighlightsPanel, AIPanel, CaptionsPanel, AudioPanel, OverlaysPanel, RecordPanel
+from .panels import MediaPanel, HighlightsPanel, AIPanel, CaptionsPanel, AudioPanel, OverlaysPanel, RecordPanel, LibraryPanel
 from .hotkeys import GlobalHotkeys
 from .widgets import Worker
 from .theme import STYLE, ACCENT, MUTED, fmt_short
@@ -41,7 +41,7 @@ TRANSITIONS = {"None": "None", "Fade": "fade", "Dip to black": "fadeblack", "Fla
                "Dissolve": "dissolve", "Slide left": "slideleft", "Slide up": "slideup", "Wipe": "wipeleft",
                "Smooth wipe": "smoothleft", "Circle open": "circleopen", "Radial": "radial", "Pixelize": "pixelize",
                "Zoom in": "zoomin", "Squeeze": "squeezeh"}
-RAIL = [("record", "record", "Record"), ("media", "media", "Media"), ("highlights", "bolt", "Highlights"), ("ai", "sparkles", "AI"),
+RAIL = [("record", "record", "Record"), ("library", "film", "Library"), ("media", "media", "Media"), ("highlights", "bolt", "Highlights"), ("ai", "sparkles", "AI"),
         ("captions", "captions", "Captions"), ("audio", "music", "Audio"), ("overlays", "layers", "Overlays")]
 
 
@@ -105,6 +105,7 @@ class MainWindow(QMainWindow, ToastHost):
         self.hotkeys.failed.connect(lambda a, c: self.toast(f"Hotkey {c} is taken by another app — pick another in Record", "warn", 6000))
         self._build_tray()
         self._rec_timer = QTimer(self, interval=250); self._rec_timer.timeout.connect(self._rec_tick); self._rec_timer.start()
+        self._game_timer = QTimer(self, interval=3000); self._game_timer.timeout.connect(self._watch_games); self._game_timer.start()
         self.apply_rec_config(start=False)
         QTimer.singleShot(4000, self._check_updates)
         self.refresh_all()
@@ -163,7 +164,12 @@ class MainWindow(QMainWindow, ToastHost):
         self.panel_stack = QStackedWidget()
         self.recorder = None
         self._rec_busy = False
-        self.panels = {"record": RecordPanel(self), "media": MediaPanel(self), "highlights": HighlightsPanel(self), "ai": AIPanel(self),
+        self.game = None              # currently detected game
+        self._proxy_jobs: set[str] = set()
+        self._was_recording = False
+        self._session_auto = False    # recording was started by the game watcher
+        self._game_gone = 0
+        self.panels = {"record": RecordPanel(self), "library": LibraryPanel(self), "media": MediaPanel(self), "highlights": HighlightsPanel(self), "ai": AIPanel(self),
                        "captions": CaptionsPanel(self), "audio": AudioPanel(self), "overlays": OverlaysPanel(self)}
         for k, _, _ in RAIL:
             self.panel_stack.addWidget(self.panels[k])
@@ -367,6 +373,8 @@ class MainWindow(QMainWindow, ToastHost):
 
     def show_panel(self, key):
         self.panel_stack.setCurrentWidget(self.panels[key]); self.rail_btns[key].setChecked(True)
+        if key == "library" and not self.panels["library"].tree.topLevelItemCount():
+            self.panels["library"].reload()
 
     def _toggle_snap(self):
         self.timeline.canvas.snap = self.b_snap.isChecked()
@@ -447,13 +455,16 @@ class MainWindow(QMainWindow, ToastHost):
         if rec.recording():
             self._run_rec(rec.stop_recording, self._capture_saved, "Saving recording…")
         else:
-            self._run_rec(rec.start_recording, lambda _: (self._beep(), self.toast(
-                f"Recording — press {rec.cfg.hotkey_record} to stop", "error", 2500)))
+            self._session_auto = False
+            g = self.game
+            self._run_rec(lambda: rec.start_recording(g), lambda _: (self._beep(), self.toast(
+                f"Recording{' ' + g.name if g else ''} — press {rec.cfg.hotkey_record} to stop", "error", 2500)))
 
     def set_replay(self, on: bool):
         rec = self._get_recorder()
         if on and not rec.replay_active():
-            self._run_rec(rec.replay_on, lambda _: self.toast(
+            g = self.game
+            self._run_rec(lambda: rec.replay_on(g), lambda _: self.toast(
                 f"Instant Replay armed — press {rec.cfg.hotkey_replay} to save the last {rec.cfg.replay_seconds}s", "ok", 4000))
         elif not on and rec.replay_active():
             rec.replay_off(); self.toast("Instant Replay off", "info", 1500)
@@ -473,13 +484,24 @@ class MainWindow(QMainWindow, ToastHost):
             self.tray.showMessage("Killcam", f"Saved {name}", QSystemTrayIcon.Information, 2500)
         self.panels["record"].refresh_recent()
         cfg = self.panels["record"].cfg
-        if cfg.auto_highlights and name.startswith("Recording") and engine.probe(path).duration > 40:
+        self.panels["library"].reload()
+        is_session = not name.startswith("Replay") and engine.probe(path).duration > 30
+        if is_session and cfg.auto_clip:
+            game = self.recorder.rec_game.name if self.recorder and self.recorder.rec_game else ""
+            self.process_session(path, game, delete_after=not cfg.keep_session)
+        elif is_session and cfg.auto_highlights:
             self.panels["highlights"].scan(path)
 
     def _rec_tick(self):
         if not self.recorder:
             return
         st = self.recorder.status()
+        if st["recording"] and not self._was_recording:
+            self.monitor.player.pause()            # free the GPU decoder for the game while recording
+        self._was_recording = st["recording"]
+        self.tray_rec.setText("Stop recording" if st["recording"] else "Start recording")
+        if self.isMinimized() or not self.isVisible():
+            return                                 # nothing to repaint while you're in-game
         self.panels["record"].show_status(st)
         e = st["elapsed"]
         self.rec_pill.setVisible(st["recording"])
@@ -488,6 +510,108 @@ class MainWindow(QMainWindow, ToastHost):
         self.tray_rec.setText("Stop recording" if st["recording"] else "Start recording")
         self.tray_replay.setText(f"Instant Replay: {'on' if st['replay'] else 'off'}")
         self.tray.setToolTip("Killcam — " + ("recording" if st["recording"] else "replay armed" if st["replay"] else "idle"))
+
+    # ======================================================== game sessions
+    def _watch_games(self):
+        cfg = self.panels["record"].cfg
+        if not engine.IS_WIN:
+            return
+        try:
+            from . import games
+            g = games.detect(cfg.custom_games, cfg.any_fullscreen)
+        except Exception:
+            g = None
+        prev = self.game
+        if self._rec_busy:                          # a capture is starting/saving — look again next tick
+            return
+        if g and (not prev or prev.pid != g.pid):
+            self.game = g; self._game_gone = 0
+            self.panels["record"].show_game(g)
+            self.toast(f"🎮 {g.name} detected", "info", 2500)
+            rec = self._get_recorder()
+            if cfg.auto_record and not rec.recording():
+                self._session_auto = True
+                self._run_rec(lambda: rec.start_recording(g), lambda _: (self._beep(), self.tray.showMessage(
+                    "Killcam", f"Recording your {g.name} session", QSystemTrayIcon.Information, 2500)))
+            elif cfg.auto_replay and not rec.replay_active():
+                self._run_rec(lambda: rec.replay_on(g))
+            return
+        if prev and not g:
+            from . import games
+            if games.is_running(prev.pid):          # alt-tabbed out of a fullscreen game: keep the session
+                return
+            self._game_gone += 1
+            if self._game_gone < 3:                 # ~9 s grace (crash/relaunch)
+                return
+            self.game = None
+            self.panels["record"].show_game(None)
+            rec = self.recorder
+            if rec and rec.recording() and self._session_auto:
+                self._session_auto = False
+                self._run_rec(rec.stop_recording, self._capture_saved, f"{prev.name} closed — saving session…")
+            if rec and rec.replay_active() and cfg.auto_replay and not rec.recording():
+                rec.replay_off()
+        elif g:
+            self.game = g                           # refresh window rect / monitor
+
+    def process_session(self, path, game="", delete_after=False, panel=None):
+        """Find best moments in a recording and save them as clips (background)."""
+        from . import moments as M
+        cfg = self.panels["record"].cfg
+        lib = panel or self.panels["library"]
+        self.toast(f"Finding the best moments in {os.path.basename(path)}…", "ai", 3500)
+
+        def job(w):
+            return M.clip_session(path, game, cfg.max_clips,
+                                  on_progress=lambda f, m: w.progress.emit(f, m), should_cancel=lambda: w.cancel)
+        wk = Worker(job)
+        wk.progress.connect(lambda f, m: lib.set_progress(f, m))
+
+        def done(r):
+            moments, clips = r
+            lib.set_progress(None); lib.reload()
+            best = ", ".join(m.label for m in sorted(moments, key=lambda m: -m.score)[:3])
+            msg = f"{len(clips)} highlight clips saved" + (f" — {best}" if best else "")
+            self.toast(msg, "ok", 6000)
+            if not self.isActiveWindow():
+                self.tray.showMessage("Killcam", msg, QSystemTrayIcon.Information, 4000)
+            if delete_after and clips:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            self.show_panel("library")
+        wk.done.connect(done)
+        wk.failed.connect(lambda e: (lib.set_progress(None), self.toast(f"Moment scan failed: {e[:200]}", "error", 8000)))
+        self.workers.append(wk); wk.start()
+        lib.set_progress(0.01, "Starting…")
+
+    def quick_share(self, path, preset, target_mb, label, session=None):
+        """One-click export of a clip (or a session's best moments) for Discord / Shorts / YouTube."""
+        info = engine.probe(path)
+        p = Project(preset=preset, fps=60 if preset != "x720" else 30, transition="fadewhite", transition_dur=0.15)
+        p.target_mb = target_mb
+        p.use_gpu = True
+        if session and session.get("moments"):
+            ms = sorted(sorted(session["moments"], key=lambda m: -m["score"])[:6], key=lambda m: m["start"])
+            p.clips = [Clip(path, m["start"], m["end"], label=m["label"], color="Punchy") for m in ms]
+        else:
+            p.clips = [Clip(path, 0, info.duration)]
+            p.transition = "None"
+        tag = {"x720": "Discord", "vert_blur": "Shorts"}.get(preset, "YouTube")
+        out = os.path.splitext(path)[0] + f" ({tag}{' ' + str(target_mb) + 'MB' if target_mb else ''}).mp4"
+        self.toast(f"Exporting for {label}…", "info", 2500)
+        lib = self.panels["library"]
+
+        def job(w):
+            engine.run_export(p, out, lambda f, eta: w.progress.emit(f, ""), lambda: w.cancel)
+            return out
+        wk = Worker(job)
+        wk.progress.connect(lambda f, m: lib.set_progress(f, f"Exporting for {label}… {int(f * 100)}%"))
+        wk.done.connect(lambda o: (lib.set_progress(None), lib.reload(), self.reveal(o),
+                                   self.toast(f"Ready to share: {os.path.basename(o)} ({os.path.getsize(o) / 1e6:.1f} MB)", "ok", 6000)))
+        wk.failed.connect(lambda e: (lib.set_progress(None), self.toast(e[:300], "error", 8000)))
+        self.workers.append(wk); wk.start()
 
     # ======================================================== updates
     def _check_updates(self):
@@ -565,10 +689,32 @@ class MainWindow(QMainWindow, ToastHost):
         self.media[path] = info
         self.panels["media"].add_item(path, info)
         self.assets.wave(path)
+        self.ensure_proxy(path, info)
         if open_it and len(self.media) == 1:
             self.open_in_source(path)
         self.toast(f"Imported {os.path.basename(path)}", "ok", 2000)
         return True
+
+    def ensure_proxy(self, path, info=None):
+        """Build a light preview copy in the background so playback/scrubbing stay smooth."""
+        mode = self.settings.get("proxy_mode", "auto")
+        info = info or self.media.get(path) or engine.probe(path)
+        if not engine.needs_proxy(info, mode) or os.path.exists(engine.proxy_path(path)):
+            return
+        if path in self._proxy_jobs:
+            return
+        self._proxy_jobs.add(path)
+        name = os.path.basename(path)
+        wk = Worker(lambda w: engine.make_proxy(path, lambda f: w.progress.emit(f, ""), lambda: w.cancel))
+        wk.progress.connect(lambda f, _m: self.panels["media"].set_badge(path, f"Optimizing {int(f * 100)}%"))
+
+        def done(_):
+            self._proxy_jobs.discard(path)
+            self.panels["media"].set_badge(path, "⚡ Smooth playback")
+            self.monitor.reload_if_showing(path)
+        wk.done.connect(done)
+        wk.failed.connect(lambda e: (self._proxy_jobs.discard(path), self.panels["media"].set_badge(path, "")))
+        self.workers.append(wk); wk.start()
 
     def remove_media(self, path):
         if any(c.path == path for c in self.project.clips):
@@ -956,7 +1102,51 @@ def resource(name: str) -> str:
     return os.path.join(base, "packaging", name)
 
 
+def selftest_moments() -> int:
+    """CI: a synthetic match with kill-feed medals must be detected, clipped, and edited by the AI agent loop."""
+    import tempfile
+    from . import moments as M, aimock
+    out = os.environ.get("KILLCAM_SELFTEST_LOG", os.path.join(tempfile.gettempdir(), "killcam_moments.txt"))
+    lines = []
+    log = lambda *a: lines.append(" ".join(str(x) for x in a))
+    d = tempfile.mkdtemp(prefix="kcm_")
+    vid = os.path.join(d, "Synthetic Session.mp4")
+    font = "C\\:/Windows/Fonts/arialbd.ttf" if engine.IS_WIN else "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    def txt(t, a, b, size, y):
+        return (f"drawtext=fontfile='{font}':text='{t}':fontsize={size}:fontcolor=white:borderw=4:bordercolor=black:"
+                f"x=(w-text_w)/2:y={y}:enable='between(t,{a},{b})'")
+    vf = ",".join([txt("DOUBLE KILL", 9, 12, 64, "h*0.42"), txt("TRIPLE KILL", 13, 16, 64, "h*0.42"),
+                   txt("HEADSHOT", 30, 32, 56, "h*0.45"), txt("VICTORY", 50, 57, 140, "h*0.35")])
+    r = engine._run([engine.FFMPEG, "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=60",
+                     "-f", "lavfi", "-i", "anoisesrc=a=0.02:d=60", "-vf", vf + ",hue=s=0.3",
+                     "-c:v", "libx264", "-preset", "veryfast", "-g", "30", "-c:a", "aac", "-shortest", vid])
+    if r.returncode != 0:
+        log("synth failed", r.stderr.decode(errors="ignore")[-400:])
+    ok = r.returncode == 0
+    if ok:
+        log("ocr available:", M.ocr_available())
+        ms, clips = M.clip_session(vid, "Synthetic", 8)
+        labels = [m.label for m in ms]
+        log("moments:", [(m.label, round(m.start, 1), round(m.end, 1), round(m.score, 2)) for m in ms])
+        log("clips:", [os.path.basename(c) for c in clips])
+        ok = any("ictory" in l for l in labels) and any("riple" in l for l in labels) and len(clips) >= 2
+        ok = ok and os.path.exists(M.sidecar_path(vid))
+        ok = ok and aimock.main(vid, log) == 0
+    log("MOMENTS", "PASS" if ok else "FAIL")
+    with open(out, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    return 0 if ok else 1
+
+
 def main():
+    if "--selftest-moments" in sys.argv:
+        try:
+            return selftest_moments()
+        except Exception:
+            import traceback
+            with open(os.environ.get("KILLCAM_SELFTEST_LOG", "selftest.txt"), "w", encoding="utf-8") as f:
+                f.write("SELFTEST ERROR\n" + traceback.format_exc())
+            return 2
     if "--selftest" in sys.argv or "--selftest-record" in sys.argv:
         try:
             return selftest_record() if "--selftest-record" in sys.argv else selftest()
@@ -973,6 +1163,9 @@ def main():
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Killcam.Editor")
         except Exception:
             pass
+    if engine.IS_WIN:
+        os.environ.setdefault("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", "d3d11va,dxva2,cuda,qsv")
+        os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
     app = QApplication(sys.argv)
     app.setApplicationName(APP)
     app.setWindowIcon(QIcon(resource("killcam.ico")))

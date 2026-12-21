@@ -15,6 +15,25 @@ STYLES = {
 }
 HYPE_TEXT = {"Gunfight": ["NO WAY", "TOO CLEAN", "LIGHT 'EM UP"], "Explosion": ["BOOM", "SEND IT"],
              "Callout": ["LET'S GO", "CLUTCH"], "Action": ["CLUTCH", "EASY"]}
+SMART_KINDS = {"win", "multi", "streak", "shot", "kill"}     # moments whose label becomes the on-screen text
+
+
+def smart_candidates(path: str, lead: float, tail: float, sensitivity: float = 1.0,
+                     on_progress=None) -> list:
+    """Kill-feed / medal aware moments as engine.Highlight windows (label = 'Triple kill', 'Victory'…)."""
+    from . import moments as M
+    out = []
+    for m in M.analyze(path, sensitivity=sensitivity, on_progress=on_progress):
+        if m.kind in ("multi", "streak", "win"):            # keep the whole play, but not forever
+            s0, e0 = max(m.start, m.peak - 9.0), min(m.end, m.peak + max(tail, 3.0))
+            if m.kind != "win":
+                s0 = min(s0, m.peak - lead)
+        else:
+            s0, e0 = m.peak - lead, m.peak + tail
+        s0 = max(0.0, s0)
+        out.append(engine.Highlight(m.peak, round(s0, 2), round(e0, 2), m.score,
+                                    m.label if m.kind in SMART_KINDS else "Gunfight"))
+    return out
 
 
 def _window(target: float) -> tuple[float, float]:
@@ -28,15 +47,24 @@ def _window(target: float) -> tuple[float, float]:
 def auto_edit(sources: list[str], target: float = 30.0, preset: str = "vert_blur", style: str = "Hype",
               music_path: str = "", music_start: float = 0.0, captions: bool = False,
               transcripts: Optional[dict] = None, sensitivity: float = 1.0, use_motion: bool = False,
-              on_progress: Optional[Callable[[float, str], None]] = None) -> Project:
+              on_progress: Optional[Callable[[float, str], None]] = None, smart: bool = True) -> Project:
     prog = on_progress or (lambda f, m: None)
     lead, tail = _window(target)
     cands = []
     for k, path in enumerate(sources):
-        prog(0.05 + 0.6 * k / max(1, len(sources)), f"Scanning {os.path.basename(path)}…")
-        for h in engine.find_highlights(path, max_count=25, before=lead, after=tail, min_gap=lead + tail,
-                                        sensitivity=sensitivity, use_motion=use_motion):
-            cands.append((path, h))
+        base = 0.05 + 0.6 * k / max(1, len(sources)); span = 0.6 / max(1, len(sources))
+        prog(base, f"Scanning {os.path.basename(path)}…")
+        hs = []
+        if smart:
+            try:
+                hs = smart_candidates(path, lead, tail, sensitivity,
+                                      lambda f, m: prog(base + span * f, f"{m} ({os.path.basename(path)})"))
+            except Exception:
+                hs = []
+        if not hs:
+            hs = engine.find_highlights(path, max_count=25, before=lead, after=tail, min_gap=lead + tail,
+                                        sensitivity=sensitivity, use_motion=use_motion)
+        cands += [(path, h) for h in hs]
     if not cands:
         raise RuntimeError("No highlight moments found. Try a longer recording or raise sensitivity.")
     prog(0.7, "Picking the best moments…")
@@ -98,7 +126,10 @@ def auto_edit(sources: list[str], target: float = 30.0, preset: str = "vert_blur
                            {"t": min(L, pk), "zoom": 1.32, "x": 0.5, "y": 0.47},
                            {"t": min(L, pk + 0.7), "zoom": 1.12, "x": 0.5, "y": 0.48},
                            {"t": L, "zoom": 1.06, "x": 0.5, "y": 0.5}]
-            if h.score >= 0.8 * top_score:
+            if h.label not in HYPE_TEXT:                    # smart moment: show what happened
+                c.text = TextStyle(h.label.upper(), "Impact", 10.0, "#FFD43B" if "ictory" in h.label else "#FFFFFF",
+                                   "#000000", False, "Top", "Pop", max(0.0, pk - 0.15), 2.0)
+            elif h.score >= 0.8 * top_score:
                 pool = HYPE_TEXT.get(h.label, HYPE_TEXT["Action"])
                 c.text = TextStyle(pool[p.clips.index(c) % len(pool)], "Impact", 10.0, "#FFFFFF", "#000000",
                                    False, "Top", "Pop", max(0.0, pk - 0.15), 1.8)

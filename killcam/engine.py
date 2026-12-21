@@ -1135,3 +1135,69 @@ def export_clips_separately(project: Project, folder: str, base: str = "highligh
                    should_cancel)
         outs.append(out)
     return outs
+
+
+# ============================================================ preview proxies
+# Editing 1440p/4K, HEVC/AV1 or very high-bitrate recordings directly makes the preview stutter.
+# Like Premiere/Resolve, Killcam plays a light 720p H.264 copy (keyframe every 0.25 s for instant
+# scrubbing) in the monitors, while exports always use the full-quality original.
+PROXY_DIR = os.path.join(CACHE_DIR, "proxies")
+
+
+def needs_proxy(info: "MediaInfo", mode: str = "auto") -> bool:
+    if mode == "off" or not info.width:
+        return False
+    if mode == "always":
+        return True
+    mbps = info.size_mb * 8 / max(info.duration, 0.1)
+    return (info.height > 1100 or info.fps > 61 or info.vcodec not in ("h264",) or mbps > 45)
+
+
+def proxy_path(path: str) -> str:
+    return os.path.join(PROXY_DIR, f"{_cache_key(path, 'proxy2')}.mp4")
+
+
+def preview_path(path: str) -> str:
+    """What the monitors should play: the proxy when it's ready, else the original."""
+    p = proxy_path(path)
+    return p if os.path.exists(p) else path
+
+
+def make_proxy(path: str, on_progress: Optional[Callable[[float], None]] = None,
+               should_cancel: Callable[[], bool] = lambda: False) -> str:
+    out = proxy_path(path)
+    if os.path.exists(out):
+        return out
+    os.makedirs(PROXY_DIR, exist_ok=True)
+    info = probe(path)
+    fps = min(60, round(info.fps) or 30)
+    enc = choose_encoder("h264", True)
+    venc = {"libx264": ["-c:v", "libx264", "-preset", "veryfast", "-tune", "fastdecode", "-crf", "23"]}.get(
+        enc, ["-c:v", enc, "-preset", "p2", "-rc", "vbr", "-cq", "24", "-b:v", "0"] if enc.endswith("nvenc")
+        else _video_codec_args(enc, 24))
+    tmp = out + ".part.mp4"
+    cmd = [FFMPEG, "-y", "-v", "error", "-hwaccel", "auto", "-i", path, "-map", "0:v:0", "-map", "0:a:0?",
+           "-vf", f"scale=-2:'min(720,ih)':flags=bilinear,fps={fps},format=yuv420p", *venc,
+           "-g", str(max(1, fps // 4)), "-bf", "0", "-c:a", "aac", "-b:a", "160k",
+           "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", tmp]
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, creationflags=_NO_WINDOW)
+    for line in p.stdout:
+        if should_cancel():
+            p.kill(); break
+        if line.startswith("out_time_us=") and on_progress:
+            try:
+                on_progress(min(1.0, int(line.split("=")[1]) / 1e6 / max(info.duration, 0.1)))
+            except ValueError:
+                pass
+    err = p.stderr.read()
+    if p.wait() != 0 or should_cancel():
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        if should_cancel():
+            raise RuntimeError("Cancelled")
+        raise RuntimeError(err[-400:])
+    os.replace(tmp, out)
+    return out

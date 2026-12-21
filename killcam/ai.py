@@ -39,10 +39,12 @@ What makes a great gameplay edit
 - Tight clips: 2-6 s each; cut dead air. Shorts/TikTok/Reels: 15-60 s total, vertical (vert_blur or vert_crop).
 - Punch-in zoom (1.2-1.4x) right on a kill, slow-mo ramp (0.3-0.5x) on the single best moment, short hype text (1-3 words, Impact, Pop).
 - Use captions when the player talks. Sync cuts to music beats when there is music.
-- Highlights come from audio analysis; when unsure whether a moment is a real kill, use view_frames to look (kill feed, hitmarkers, "eliminated" banners).
+- find_moments is the best source of plays: it reads the kill feed, medals and victory screens (DOUBLE KILL, VICTORY, HEADSHOT, kill streaks) and combines that with gunfire audio. Use its labels (e.g. "Triple kill") for hype text. find_highlights is audio-only.
+- When unsure whether a moment is a real kill, use view_frames to look (kill feed, hitmarkers, "eliminated" banners).
+- Prefer ordering a montage as: strong hook, build-up, best play (often the win or biggest multi-kill) last.
 
 How to work
-- Start from the project state you're given. Use list_media / find_highlights / get_transcript / view_frames to understand footage.
+- Start from the project state you're given. Use list_media / find_moments / get_transcript / view_frames to understand footage.
 - For "make me a video/short/montage" requests, auto_edit is a strong starting point; then refine it.
 - Make the edit directly; only ask a question if the request is truly impossible to interpret.
 - Finish with a SHORT reply (max ~5 lines): what you changed and why. No markdown headings."""
@@ -68,6 +70,13 @@ TOOLS = [
           "Returns peak time, suggested window and 0-1 score.",
           {"path": STR, "max_count": INT, "sensitivity": {"type": "number", "description": "0.3-3, higher finds more"},
            "lead": NUM, "tail": NUM}, ["path"]),
+    _tool("find_moments", "Smart detection of the best plays in a recording: reads the kill feed, medals and "
+          "victory screens on screen plus gunfire audio. Returns moments best-first with kind "
+          "(win/multi/streak/shot/kill/gunfight), label (e.g. 'Triple kill', 'Victory'), kills, window and 0-1 score. "
+          "Slow the first time for long recordings (cached after).",
+          {"path": STR, "max_count": INT, "kinds": {"type": "array", "items": {"type": "string",
+           "enum": ["win", "multi", "streak", "shot", "kill", "gunfight"]}, "description": "only these kinds"}},
+          ["path"]),
     _tool("get_transcript", "What the player says (speech-to-text words with source times). Only available after captions were generated.",
           {"path": STR, "start": NUM, "end": NUM}, ["path"]),
     _tool("view_frames", "Look at frames of a recording at given source times (max 6). Use to verify kills, menus, deaths.",
@@ -193,6 +202,18 @@ class Executor:
         return [{"peak": round(h.time, 2), "start": round(h.start, 2), "end": round(h.end, 2),
                  "score": round(h.score, 2), "label": h.label} for h in hs]
 
+    def t_find_moments(self, path, max_count=12, kinds=None):
+        from . import moments as M
+        path = self._path(path)
+        self.log(f"Reading the kill feed in {os.path.basename(path)}…")
+        ms = M.analyze(path)
+        if kinds:
+            ms = [m for m in ms if m.kind in kinds]
+        return [{"kind": m.kind, "label": m.label, "peak": round(m.peak, 2), "start": round(m.start, 2),
+                 "end": round(m.end, 2), "score": round(m.score, 2), "kills": m.kills,
+                 "on_screen_text": m.texts[:4]} for m in ms[:int(max_count)]] or \
+            "No moments found (no kill feed text or gunfire). Try find_highlights with higher sensitivity or view_frames."
+
     def t_get_transcript(self, path, start=0.0, end=1e9):
         path = self._path(path)
         words = [w for w in self.p.transcripts.get(path, []) if start <= w[0] <= end]
@@ -231,7 +252,9 @@ class Executor:
         new = autoedit.auto_edit(srcs, float(target_seconds), format or self.p.preset, style,
                                  self.p.music_path, self.p.music_start, cap, self.p.transcripts)
         new.overlays, new.transcripts = self.p.overlays, self.p.transcripts
-        new.encoder, new.quality, new.loudness = self.p.encoder, self.p.quality, self.p.loudness
+        for k in ("encoder", "quality", "loudness", "container", "vcodec", "use_gpu", "target_mb", "gif_width", "gif_fps"):
+            if hasattr(self.p, k):
+                setattr(new, k, getattr(self.p, k))
         if not cap:
             new.captions = self.p.captions
         self.p.__dict__.update(new.__dict__)

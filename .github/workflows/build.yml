@@ -16,7 +16,7 @@ concurrency:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -46,7 +46,7 @@ jobs:
         shell: pwsh
         run: |
           if ("${{ github.ref_type }}" -eq "tag") { $v = "${{ github.ref_name }}".TrimStart("v") }
-          else { $v = "3.1.${{ github.run_number }}" }
+          else { $v = "3.2.${{ github.run_number }}" }
           "version=$v" >> $env:GITHUB_OUTPUT
           "VERSION = `"$v`"" | Set-Content -Encoding utf8 killcam\_version.py
 
@@ -66,6 +66,7 @@ jobs:
           --collect-submodules anthropic --collect-data anthropic
           --hidden-import PySide6.QtSvg
           --hidden-import pyaudiowpatch --collect-binaries pyaudiowpatch
+          --collect-all rapidocr_onnxruntime --collect-binaries cv2 --hidden-import psutil
           run_killcam.py
 
       - name: Make a speech sample (Windows TTS) for the captions test
@@ -97,6 +98,16 @@ jobs:
           if (-not $p.WaitForExit(240000)) { Stop-Process -Id $p.Id -Force; if (Test-Path rectest.txt) { Get-Content rectest.txt }; throw "Record self-test timed out" }
           if (Test-Path rectest.txt) { Get-Content rectest.txt }
           if ($p.ExitCode -ne 0) { throw "Record self-test failed (exit $($p.ExitCode))" }
+
+      - name: Self-test best-moment detection (kill feed OCR) + AI editor agent loop
+        shell: pwsh
+        run: |
+          $env:KILLCAM_SELFTEST_LOG = "$PWD\momtest.txt"
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $p = Start-Process dist\Killcam\Killcam.exe -ArgumentList "--selftest-moments" -PassThru
+          if (-not $p.WaitForExit(600000)) { Stop-Process -Id $p.Id -Force; if (Test-Path momtest.txt) { Get-Content momtest.txt }; throw "Moments self-test timed out" }
+          if (Test-Path momtest.txt) { Get-Content momtest.txt }
+          if ($p.ExitCode -ne 0) { throw "Moments self-test failed (exit $($p.ExitCode))" }
 
       - name: Build installer (Inno Setup)
         shell: pwsh

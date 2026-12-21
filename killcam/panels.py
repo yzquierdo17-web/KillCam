@@ -73,9 +73,18 @@ class MediaPanel(Panel):
     def add_item(self, path, info):
         pm = self.win.assets.thumb_sync(path, min(5.0, info.duration / 2), 264)
         it = QListWidgetItem(QIcon(pm), f"{os.path.basename(path)}\n{fmt_short(info.duration)} · {info.height}p{info.fps:g}")
-        it.setData(Qt.UserRole, path); it.setToolTip(path)
+        it.setData(Qt.UserRole, path); it.setData(Qt.UserRole + 1, it.text()); it.setToolTip(path)
+        if os.path.exists(engine.proxy_path(path)):
+            it.setText(it.text() + " · ⚡")
         self.list.addItem(it)
         return it
+
+    def set_badge(self, path, badge: str):
+        for i in range(self.list.count()):
+            it = self.list.item(i)
+            if it.data(Qt.UserRole) == path:
+                base = it.data(Qt.UserRole + 1)
+                it.setText(base + (f" · {badge}" if badge else ""))
 
     def selected_paths(self):
         return [it.data(Qt.UserRole) for it in self.list.selectedItems()]
@@ -107,7 +116,9 @@ class HighlightRow(QWidget):
             img.setPixmap(pm.scaled(100, 56, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
         lay.addWidget(img)
         col = QVBoxLayout(); col.setSpacing(3)
-        col.addWidget(QLabel(f"<b>{h.label}</b>  <span style='color:{MUTED}'>@ {fmt_short(h.time)}</span>"))
+        icon = next((v for k, v in (("ictory", "🏆"), ("kill", "🔥"), ("treak", "💀"), ("eadshot", "🎯"),
+                                     ("Explosion", "💥"), ("Callout", "📣")) if k in h.label), "✚" if h.label != "Gunfight" else "💥")
+        col.addWidget(QLabel(f"{icon} <b>{h.label}</b>  <span style='color:{MUTED}'>@ {fmt_short(h.time)}</span>"))
         bar = QProgressBar(); bar.setRange(0, 100); bar.setValue(int(h.score * 100)); bar.setTextVisible(False)
         col.addWidget(bar)
         col.addWidget(muted(f"Intensity {int(h.score * 100)} · {h.end - h.start:.1f}s", False))
@@ -115,7 +126,7 @@ class HighlightRow(QWidget):
 
 
 class HighlightsPanel(Panel):
-    title, subtitle = "Highlights", "Finds gunfights, explosions and callouts by listening to the game audio."
+    title, subtitle = "Highlights", "Finds kill streaks, multi-kills, wins and big fights in your recordings."
 
     def __init__(self, win):
         super().__init__(win)
@@ -126,6 +137,11 @@ class HighlightsPanel(Panel):
         self.tail = QDoubleSpinBox(); self.tail.setRange(0.5, 30); self.tail.setValue(2.0); self.tail.setSuffix(" s")
         self.sens = SliderRow(0.3, 3.0, 0.1, 1.0, "{:.1f}×")
         self.motion = QCheckBox("Also analyse on-screen motion (slower)")
+        self.smart = QCheckBox("Smart detection — read kill feed, medals && victory screens")
+        self.smart.setChecked(True)
+        self.smart.setToolTip("Reads on-screen text (DOUBLE KILL, VICTORY, HEADSHOT, kill streaks…) together with the "
+                              "game audio. Works offline.")
+        f.addRow(self.smart)
         f.addRow("Max moments", self.count); f.addRow("Lead-in", self.lead); f.addRow("Follow-through", self.tail)
         f.addRow("Sensitivity", self.sens); f.addRow(self.motion)
         self.lay.addLayout(f)
@@ -146,8 +162,17 @@ class HighlightsPanel(Panel):
             self.win.toast("Import a recording first", "warn"); return
         args = dict(max_count=self.count.value(), before=self.lead.value(), after=self.tail.value(),
                     sensitivity=self.sens.value(), use_motion=self.motion.isChecked())
-        w = Worker(lambda w: engine.find_highlights(path, on_progress=lambda f: w.progress.emit(f, ""), **args))
-        w.progress.connect(lambda f, _: self.prog.setValue(int(f * 100)))
+        smart = self.smart.isChecked()
+
+        def job(w):
+            if smart:
+                hs = autoedit.smart_candidates(path, args["before"], args["after"], args["sensitivity"],
+                                               lambda f, m: w.progress.emit(f, m))
+                if hs:
+                    return sorted(sorted(hs, key=lambda h: -h.score)[:args["max_count"]], key=lambda h: h.time)
+            return engine.find_highlights(path, on_progress=lambda f: w.progress.emit(f, ""), **args)
+        w = Worker(job)
+        w.progress.connect(lambda f, m: (self.prog.setValue(int(f * 100)), m and self.btn.setText(m)))
         w.done.connect(lambda hs: self._done(path, hs))
         w.failed.connect(lambda e: (self._busy(False), self.win.toast(e, "error")))
         self.win.workers.append(w); self._busy(True, os.path.basename(path)); w.start()
@@ -182,6 +207,7 @@ class HighlightsPanel(Panel):
 
 # ============================================================ AI Director
 SUGGESTIONS = [("30s TikTok of best kills", "Make a 30 second vertical TikTok of my best kills"),
+               ("Multi-kills + win montage", "Find my multi-kills, kill streaks and the win, and make a hype montage ending on the best play"),
                ("Hype text on kills", "Add short hype text on every kill"),
                ("Slow-mo the best play", "Find the single best moment and give it a smooth slow-mo ramp with a punch-in"),
                ("Sync cuts to music", "Sync the cuts to the music beat and add a subtle beat pulse"),
@@ -295,7 +321,9 @@ class AIPanel(Panel):
         self._abusy(False)
         p = self.win.project
         newp.overlays, newp.transcripts = p.overlays, p.transcripts
-        newp.encoder, newp.quality, newp.loudness = p.encoder, p.quality, p.loudness
+        for k in ("encoder", "quality", "loudness", "container", "vcodec", "use_gpu", "target_mb", "gif_width", "gif_fps"):
+            if hasattr(p, k):
+                setattr(newp, k, getattr(p, k))
         if not self.use_caps.isChecked():
             newp.captions = p.captions
         self.win.replace_project(newp, f"Auto Edit ({self.style.value()})")
@@ -764,6 +792,27 @@ class RecordPanel(Panel):
         self.health = muted("", False); cl.addWidget(self.health)
         self.lay.addWidget(card)
 
+        # ---- game capture & auto sessions
+        self.lay.addWidget(section("Game capture"))
+        gc = QWidget(); gc.setObjectName("card"); gl = QVBoxLayout(gc); gl.setContentsMargins(12, 10, 12, 10)
+        self.detected = QLabel("No game running"); self.detected.setObjectName("h2"); self.detected.setWordWrap(True)
+        self.detected_sub = muted(""); gl.addWidget(self.detected); gl.addWidget(self.detected_sub)
+        self.mode = Chips([("Follow the game", "game"), ("Whole display", "display")], self.cfg.capture_mode)
+        gl.addWidget(self.mode)
+        self.auto_rec = QCheckBox("Auto-record full game sessions")
+        self.auto_rec.setToolTip("Starts when a game launches, stops when you quit it")
+        self.auto_rep = QCheckBox("Arm Instant Replay while gaming")
+        self.auto_clip = QCheckBox("Auto-clip best moments after a session")
+        self.auto_clip.setToolTip("Kill streaks, multi-kills, wins, headshots and big fights — saved as separate clips")
+        self.keep = QCheckBox("Keep the full session video")
+        self.anyfs = QCheckBox("Treat any fullscreen app as a game")
+        for w in (self.auto_rec, self.auto_rep, self.auto_clip, self.keep, self.anyfs):
+            gl.addWidget(w)
+        ar = QHBoxLayout(); ar.addWidget(muted("Max clips per session", False)); self.maxc = QSpinBox(); self.maxc.setRange(1, 50)
+        ar.addWidget(self.maxc); ar.addStretch(); gl.addLayout(ar)
+        gl.addWidget(text_button("Add a game…", "plus", self._add_game))
+        self.lay.addWidget(gc)
+
         # ---- settings
         self.lay.addWidget(section("Video"))
         f = QFormLayout(); f.setVerticalSpacing(8)
@@ -820,8 +869,11 @@ class RecordPanel(Panel):
         self.lay.addWidget(self.recent)
         self.note = muted(""); self.lay.addWidget(self.note)
 
-        for w in (self.fps, self.qual, self.rlen, self.cont):
+        for w in (self.fps, self.qual, self.rlen, self.cont, self.mode):
             w.changed.connect(self._apply)
+        for w in (self.auto_rec, self.auto_rep, self.auto_clip, self.keep, self.anyfs):
+            w.toggled.connect(self._apply)
+        self.maxc.valueChanged.connect(self._apply)
         self.res.currentIndexChanged.connect(self._apply)
         for w in (self.cursor, self.game, self.mic, self.autohl):
             w.toggled.connect(self._apply)
@@ -846,6 +898,9 @@ class RecordPanel(Panel):
         self.display.setCurrentIndex(max(0, self.display.findData(c.monitor)))
         self.fps.set_value(c.fps); self.res.setCurrentIndex(max(0, self.res.findData(c.resolution))); self.qual.set_value(c.quality)
         self.cursor.setChecked(c.cursor); self.game.setChecked(c.game_audio); self.mic.setChecked(c.mic)
+        self.mode.set_value(c.capture_mode); self.auto_rec.setChecked(c.auto_record); self.auto_rep.setChecked(c.auto_replay)
+        self.auto_clip.setChecked(c.auto_clip); self.keep.setChecked(c.keep_session); self.anyfs.setChecked(c.any_fullscreen)
+        self.maxc.setValue(c.max_clips)
         self.micg.setValue(c.mic_gain); self.sync.setValue(c.sync_offset); self.rlen.set_value(c.replay_seconds)
         self.hk_rec.setText(c.hotkey_record); self.hk_rep.setText(c.hotkey_replay)
         self.folder.setText(c.out_folder()); self.cont.set_value(c.container); self.autohl.setChecked(c.auto_highlights)
@@ -865,6 +920,9 @@ class RecordPanel(Panel):
         c.mic_gain, c.sync_offset = self.micg.value(), self.sync.value()
         c.replay_seconds = self.rlen.value() or 60; c.container = self.cont.value() or "mp4"
         c.auto_highlights = self.autohl.isChecked()
+        c.capture_mode = self.mode.value() or "game"; c.auto_record = self.auto_rec.isChecked()
+        c.auto_replay = self.auto_rep.isChecked(); c.auto_clip = self.auto_clip.isChecked()
+        c.keep_session = self.keep.isChecked(); c.any_fullscreen = self.anyfs.isChecked(); c.max_clips = self.maxc.value()
         for le, attr in ((self.hk_rec, "hotkey_record"), (self.hk_rep, "hotkey_replay")):
             t = le.text().strip()
             if t and hotkeys.parse(t) is None:
@@ -874,6 +932,23 @@ class RecordPanel(Panel):
         self.win.settings["rec"] = asdict_safe(c); self.win._save_settings()
         self.win.apply_rec_config()
         self.keys_lbl.setText(f"Hotkeys work in-game:  {c.hotkey_record} record  ·  {c.hotkey_replay} save replay")
+
+    def _add_game(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Pick the game's .exe", "C:\\", "Programs (*.exe)")
+        if f:
+            exe = os.path.basename(f).lower()
+            name = os.path.splitext(os.path.basename(f))[0].replace("-Win64-Shipping", "")
+            self.cfg.custom_games[exe] = name
+            self._apply(); self.win.toast(f"{name} will be detected as a game", "ok")
+
+    def show_game(self, game):
+        if game:
+            kind = "fullscreen" if game.fullscreen else f"windowed {game.rect[2]}×{game.rect[3]}"
+            self.detected.setText(f"🎮  {game.name}")
+            self.detected_sub.setText(f"{game.exe} · {kind} · Display {game.monitor + 1}")
+        else:
+            self.detected.setText("No game running")
+            self.detected_sub.setText("Killcam watches for games and can record them automatically.")
 
     def _pick_folder(self):
         d = QFileDialog.getExistingDirectory(self, "Save recordings to", self.cfg.out_folder())
@@ -897,7 +972,8 @@ class RecordPanel(Panel):
         rec, rep = st["recording"], st["replay"]
         col = ACCENT if rec else ("#51CF66" if rep else "#5A5D6A")
         self.dot.setPixmap(icons.pixmap("record", 22, col))
-        self.state.setText("Recording" if rec else ("Instant Replay armed" if rep else "Ready"))
+        g = st.get("game") or ""
+        self.state.setText(("Recording" if rec else ("Instant Replay armed" if rep else "Ready")) + (f" · {g}" if g and (rec or rep) else ""))
         e = st["elapsed"]
         self.timer_lbl.setText(f"{int(e // 3600):02d}:{int(e % 3600 // 60):02d}:{int(e % 60):02d}" if rec else "")
         self.rec_btn.setText("Stop recording" if rec else "Start recording")
@@ -917,3 +993,199 @@ class RecordPanel(Panel):
 def asdict_safe(c):
     from dataclasses import asdict
     return asdict(c)
+
+
+# ============================================================ Library
+class LibraryPanel(Panel):
+    title, subtitle = "Library", "Your sessions, replays and auto-clipped best moments."
+
+    KIND_ICON = {"win": "🏆", "multi": "🔥", "streak": "💀", "shot": "🎯", "kill": "✚", "gunfight": "💥"}
+
+    def __init__(self, win):
+        super().__init__(win)
+        from PySide6.QtWidgets import QTreeWidget, QTreeWidgetItem
+        self.QTreeWidgetItem = QTreeWidgetItem
+        r = QHBoxLayout()
+        r.addWidget(text_button("Refresh", "back5", self.reload))
+        r.addWidget(text_button("Open folder", "folder", lambda: win.reveal(self._root())))
+        r.addStretch(); self.lay.addLayout(r)
+        self.tree = QTreeWidget(); self.tree.setHeaderHidden(True); self.tree.setIconSize(QSize(96, 54))
+        self.tree.setMinimumHeight(170); self.tree.setIndentation(14)
+        self.tree.setStyleSheet("QTreeWidget{background:transparent;border:none;} QTreeWidget::item{padding:4px;border-radius:6px;}"
+                                "QTreeWidget::item:selected{background:rgba(255,70,85,0.18);}")
+        self.tree.itemDoubleClicked.connect(self._open)
+        self.tree.currentItemChanged.connect(lambda *_: self._sel_changed())
+        self.lay.addWidget(self.tree, 1)
+        self.info = muted(""); self.info.setWordWrap(True); self.lay.addWidget(self.info)
+        self.prog = QProgressBar(); self.prog.setVisible(False); self.lay.addWidget(self.prog)
+        g = QGridLayout(); g.setSpacing(6)
+        self.b_edit = text_button("Edit moments", "film", self.edit_moments, "accent")
+        self.b_montage = text_button("Auto montage", "sparkles", self.montage)
+        self.b_find = text_button("Find moments", "bolt", self.find_moments)
+        self.b_share = text_button("Quick share", "export", self.share_menu)
+        self.b_show = text_button("Show", "folder", lambda: self._cur() and win.reveal(self._cur()["path"]))
+        self.b_del = text_button("Delete", "trash", self.delete)
+        for k, b in enumerate((self.b_edit, self.b_montage, self.b_find, self.b_share, self.b_show, self.b_del)):
+            b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed); g.addWidget(b, k // 2, k % 2)
+        self.lay.addLayout(g)
+        self._busy = None
+        self._sel_changed()
+
+    def _root(self):
+        return self.win.panels["record"].cfg.out_folder()
+
+    def _cur(self):
+        it = self.tree.currentItem()
+        return it.data(0, Qt.UserRole) if it else None
+
+    def refresh(self):
+        pass                    # project edits don't change the library
+
+    def reload(self):
+        from . import moments as M
+        root = self._root()
+        self.tree.clear()
+        groups: dict[str, list[str]] = {}
+        for dirpath, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if not d.endswith(" - Highlights")]
+            for f in files:
+                if f.lower().endswith((".mp4", ".mkv")):
+                    rel = os.path.relpath(dirpath, root)
+                    groups.setdefault("Other captures" if rel == "." else rel, []).append(os.path.join(dirpath, f))
+        total_sessions = 0
+        for game in sorted(groups, key=lambda g: (g == "Other captures", g.lower())):
+            files = sorted(groups[game], key=os.path.getmtime, reverse=True)
+            top = self.QTreeWidgetItem([f"{game}   ·   {len(files)}"]); top.setFlags(Qt.ItemIsEnabled)
+            f = top.font(0); f.setBold(True); top.setFont(0, f)
+            self.tree.addTopLevelItem(top)
+            for path in files:
+                total_sessions += 1
+                sess = M.load_session(path)
+                try:
+                    dur = engine.probe(path).duration
+                except Exception:
+                    dur = 0
+                is_replay = os.path.basename(path).startswith("Replay")
+                badge = ""
+                if sess:
+                    n = len(sess.get("clips", []))
+                    kinds = [m["kind"] for m in sess.get("moments", [])[:5]]
+                    badge = f"  ·  {n} clips " + "".join(self.KIND_ICON.get(k, "") for k in kinds)
+                it = self.QTreeWidgetItem([f"{os.path.splitext(os.path.basename(path))[0]}\n{fmt_short(dur)}"
+                                           f"{'  ·  replay' if is_replay else ''}{badge}"])
+                it.setIcon(0, QIcon(self.win.assets.thumb_sync(path, min(4.0, dur / 2), 192)))
+                it.setData(0, Qt.UserRole, {"type": "video", "path": path, "session": sess})
+                top.addChild(it)
+                if sess:
+                    hl = os.path.join(os.path.dirname(path), os.path.splitext(os.path.basename(path))[0] + " - Highlights")
+                    for c in sess.get("clips", []):
+                        cp = os.path.join(hl, c)
+                        if os.path.exists(cp):
+                            mk = next((m for m in sess.get("moments", []) if c[3:].startswith(m["label"])), None)
+                            icon = self.KIND_ICON.get(mk["kind"], "") if mk else ""
+                            ch = self.QTreeWidgetItem([f"{icon}  {os.path.splitext(c)[0]}"])
+                            ch.setData(0, Qt.UserRole, {"type": "clip", "path": cp, "moment": mk})
+                            it.addChild(ch)
+            top.setExpanded(True)
+            if top.childCount():
+                top.child(0).setExpanded(True)          # newest session shows its clips
+        if not total_sessions:
+            e = self.QTreeWidgetItem(["No captures yet — record a session or turn on auto-record in Record"])
+            e.setFlags(Qt.NoItemFlags); self.tree.addTopLevelItem(e)
+        self._sel_changed()
+
+    def _sel_changed(self):
+        d = self._cur()
+        vid = bool(d and d["type"] == "video")
+        has = bool(vid and d.get("session"))
+        self.b_edit.setEnabled(has); self.b_montage.setEnabled(has); self.b_find.setEnabled(vid and not self._busy)
+        for b in (self.b_share, self.b_show, self.b_del):
+            b.setEnabled(bool(d))
+        if not d:
+            self.info.setText("Select a session or clip.")
+        elif d["type"] == "clip":
+            m = d.get("moment")
+            self.info.setText(f"{m['label']} · {m['end'] - m['start']:.1f}s · score {int(m['score'] * 100)}" if m else "Clip")
+        elif has:
+            ms = d["session"].get("moments", [])
+            best = ", ".join(m["label"] for m in ms[:4])
+            self.info.setText(f"{len(ms)} moments found — best: {best}")
+        else:
+            self.info.setText("Not analysed yet — press Find moments to detect kill streaks, wins and best plays.")
+
+    def _open(self, it, _col=0):
+        d = it.data(0, Qt.UserRole)
+        if d:
+            self.win.add_media(d["path"], open_it=False); self.win.open_in_source(d["path"])
+
+    def edit_moments(self):
+        d = self._cur()
+        if not d or not d.get("session"):
+            return
+        ms = sorted(d["session"]["moments"], key=lambda m: m["start"])[:20]
+        self.win.add_media(d["path"], open_it=False)
+        clips = [Clip(d["path"], round(m["start"], 2), round(m["end"], 2), label=m["label"]) for m in ms if m["score"] >= 0.2]
+        self.win.add_clips(clips, f"Add {len(clips)} moments")
+        self.win.timeline.canvas.zoom_to_fit()
+
+    def montage(self):
+        d = self._cur()
+        if d and d.get("session"):
+            self.win.add_media(d["path"], open_it=False)
+            ai = self.win.panels["ai"]
+            self.win.show_panel("ai"); ai.tabs.setCurrentIndex(0)
+            self.win.panels["media"].list.clearSelection()
+            for i in range(self.win.panels["media"].list.count()):
+                item = self.win.panels["media"].list.item(i)
+                item.setSelected(item.data(Qt.UserRole) == d["path"])
+            ai.auto()
+
+    def find_moments(self):
+        d = self._cur()
+        if not d or d["type"] != "video" or self._busy:
+            return
+        self.win.process_session(d["path"], "", panel=self)
+
+    def set_progress(self, f: float | None, msg: str = ""):
+        self._busy = f is not None
+        self.prog.setVisible(f is not None)
+        if f is not None:
+            self.prog.setValue(int(f * 100)); self.info.setText(msg)
+        self._sel_changed()
+
+    def share_menu(self):
+        d = self._cur()
+        if not d:
+            return
+        m = QMenu(self)
+        for lab, preset, mb in [("Discord · under 10 MB", "x720", 10), ("Discord Nitro · 50 MB", "yt1080", 50),
+                                ("TikTok / Shorts / Reels · 9:16", "vert_blur", 0), ("YouTube 1080p60", "yt1080", 0)]:
+            m.addAction(lab, lambda p=preset, mb=mb, lab=lab: self.win.quick_share(d["path"], p, mb, lab, d.get("session")))
+        m.exec(self.b_share.mapToGlobal(self.b_share.rect().bottomLeft()))
+
+    def delete(self):
+        d = self._cur()
+        if not d:
+            return
+        from PySide6.QtWidgets import QMessageBox
+        name = os.path.basename(d["path"])
+        extra = " and its highlight clips" if d["type"] == "video" and d.get("session") else ""
+        if QMessageBox.question(self, "Delete", f"Permanently delete {name}{extra}? This can't be undone.") != QMessageBox.Yes:
+            return
+        import shutil
+        from . import moments as M
+        try:
+            if any(c.path == d["path"] for c in self.win.project.clips):
+                self.win.toast("That file is used on the timeline", "warn"); return
+            os.remove(d["path"])
+            if d["type"] == "video":
+                sc = M.sidecar_path(d["path"])
+                if os.path.exists(sc):
+                    os.remove(sc)
+                hl = os.path.splitext(d["path"])[0] + " - Highlights"
+                if os.path.isdir(hl):
+                    shutil.rmtree(hl, ignore_errors=True)
+            self.win.toast(f"Deleted {name}", "info")
+        except OSError as e:
+            self.win.toast(f"Couldn't delete: {e}", "error")
+        self.reload()

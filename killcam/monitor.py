@@ -427,8 +427,20 @@ class Monitor(QWidget):
         if self.mode == "program":
             self._apply_clip_look(self.cur)
 
+    def reload_if_showing(self, path):
+        """A proxy just finished: switch the player to it, keeping the position."""
+        cur = self.player.source().toLocalFile()
+        if cur and os.path.normcase(os.path.abspath(cur)) == os.path.normcase(os.path.abspath(path)):
+            playing = self.player.playbackState() == QMediaPlayer.PlayingState
+            pos = self.player.position() / 1000
+            self.player.setSource(QUrl.fromLocalFile(engine.preview_path(path)))
+            self._pending_seek = int(pos * 1000)
+            if playing:
+                self.player.play()
+
     def _load(self, path, pos_s):
-        if self.player.source().toLocalFile() != path:
+        path = engine.preview_path(path)          # light proxy when available; exports use the original
+        if os.path.normcase(self.player.source().toLocalFile()) != os.path.normcase(path):
             self.player.setSource(QUrl.fromLocalFile(path))
             self._pending_seek = int(pos_s * 1000)
         else:
@@ -479,7 +491,7 @@ class Monitor(QWidget):
         if not (0 <= self.cur < len(self.project.clips)) or self._pending_seek is not None:
             return
         c = self.project.clips[self.cur]
-        if self.player.source().toLocalFile() != c.path:
+        if os.path.normcase(self.player.source().toLocalFile()) != os.path.normcase(engine.preview_path(c.path)):
             return
         local = min(c.src_to_local(max(t, c.start)), c.length)
         self.seq_t = self.offsets()[self.cur] + local

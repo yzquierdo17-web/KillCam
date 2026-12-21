@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import csv
 import glob
+import functools
 import math
 import os
 import shutil
@@ -53,9 +54,20 @@ class RecConfig:
     hotkey_record: str = "F9"
     hotkey_replay: str = "F10"
     auto_highlights: bool = True
+    capture_mode: str = "game"            # game (follow the running game) | display
+    auto_record: bool = False             # record full game sessions automatically
+    auto_replay: bool = True              # arm Instant Replay while a game runs
+    auto_clip: bool = True                # after a session: find best moments and save them as clips
+    keep_session: bool = True             # keep the full session video after clipping
+    max_clips: int = 12
+    any_fullscreen: bool = True           # treat unknown fullscreen apps as games
+    custom_games: dict = field(default_factory=dict)   # exe -> name
 
-    def out_folder(self) -> str:
+    def out_folder(self, game: str = "") -> str:
         f = self.folder or os.path.join(os.path.expanduser("~"), "Videos", "Killcam")
+        if game:
+            from .games import safe_name
+            f = os.path.join(f, safe_name(game))
         os.makedirs(f, exist_ok=True)
         return f
 
@@ -220,6 +232,16 @@ def ddagrab_available() -> bool:
     return engine.IS_WIN and b"ddagrab" in r.stdout and b"Unknown" not in r.stdout
 
 
+@functools.lru_cache(maxsize=None)
+def has_filter(name: str) -> bool:
+    r = engine._run([engine.FFMPEG, "-hide_banner", "-h", f"filter={name}"])
+    return name.encode() in r.stdout and b"Unknown filter" not in r.stdout + r.stderr
+
+
+def _even(x: float) -> int:
+    return max(2, int(round(x / 2)) * 2)
+
+
 def pick_encoder(pref: str = "auto") -> str:
     encs = engine.detect_encoders()
     if pref != "auto" and pref in encs:
@@ -231,8 +253,8 @@ def pick_encoder(pref: str = "auto") -> str:
 
 
 def _enc_args(enc: str, q: int, fps: int) -> list[str]:
-    g = ["-g", str(fps * SEG), "-keyint_min", str(fps * SEG), "-sc_threshold", "0"] if enc == "libx264" \
-        else ["-g", str(fps * SEG)]
+    g = ["-g", str(fps), "-keyint_min", str(fps), "-sc_threshold", "0"] if enc == "libx264" \
+        else ["-g", str(fps)]                     # keyframe every second: exact replay cuts + fast moment scans
     if enc.endswith("nvenc"):
         return ["-c:v", enc, "-preset", "p4", "-tune", "ll", "-rc", "vbr", "-cq", str(q), "-b:v", "0",
                 "-forced-idr", "1"] + g
@@ -247,8 +269,14 @@ def _enc_args(enc: str, q: int, fps: int) -> list[str]:
 class VideoCapture:
     """One FFmpeg capture process writing either a single MKV or a replay ring of TS segments."""
 
-    def __init__(self, cfg: RecConfig, backend: str):
+    def __init__(self, cfg: RecConfig, backend: str, monitor: Optional[int] = None,
+                 crop: Optional[tuple[int, int, int, int]] = None, window_title: str = "", gpu: bool = True):
         self.cfg, self.backend = cfg, backend
+        self.gpu = gpu                  # zero-copy: frames stay on the GPU from capture to encoder
+        self.zero_copy = False
+        self.monitor = cfg.monitor if monitor is None else monitor
+        self.crop = crop
+        self.window_title = window_title
         self.proc: Optional[subprocess.Popen] = None
         self.t_v0: Optional[float] = None          # wall time of video t=0
         self.fps = 0.0
@@ -261,13 +289,51 @@ class VideoCapture:
         c = self.cfg
         scale = {"1440p": ",scale=-2:1440", "1080p": ",scale=-2:1080", "720p": ",scale=-2:720"}.get(c.resolution, "")
         if self.backend == "ddagrab":
-            return ["-filter_complex",
-                    f"ddagrab=output_idx={c.monitor}:framerate={c.fps}:draw_mouse={int(c.cursor)},"
-                    f"hwdownload,format=bgra{scale},format=nv12[v]", "-map", "[v]"]
+            area = ""
+            if self.crop:
+                x, y, w, h = self.crop
+                area = f":offset_x={x}:offset_y={y}:video_size={w}x{h}"
+            grab = f"ddagrab=output_idx={self.monitor}:framerate={c.fps}:draw_mouse={int(c.cursor)}{area}"
+            # Zero-copy: NVENC / AMF read Desktop Duplication's D3D11 textures directly, so no frame is
+            # ever copied to system memory or converted on the CPU — far less load while you play.
+            if self.gpu and self.encoder.endswith(("nvenc", "amf")):
+                tgt = self._target_size()
+                if tgt is None:
+                    self.zero_copy = True
+                    return ["-filter_complex", f"{grab}[v]", "-map", "[v]"]
+                if has_filter("scale_d3d11"):
+                    self.zero_copy = True
+                    return ["-filter_complex", f"{grab},scale_d3d11=width={tgt[0]}:height={tgt[1]}[v]", "-map", "[v]"]
+            self.zero_copy = False
+            return ["-filter_complex", f"{grab},hwdownload,format=bgra{scale},format=nv12[v]", "-map", "[v]"]
         if self.backend == "gdigrab":
-            return ["-f", "gdigrab", "-framerate", str(c.fps), "-draw_mouse", str(int(c.cursor)), "-i", "desktop",
+            src = ["-i", "desktop"]
+            if self.crop:
+                from .games import monitors
+                mons = monitors()
+                mx, my = mons[self.monitor][:2] if self.monitor < len(mons) else (0, 0)
+                x, y, w, h = self.crop
+                src = ["-offset_x", str(mx + x), "-offset_y", str(my + y), "-video_size", f"{w}x{h}", "-i", "desktop"]
+            return ["-f", "gdigrab", "-framerate", str(c.fps), "-draw_mouse", str(int(c.cursor)), *src,
                     "-vf", f"pad=ceil(iw/2)*2:ceil(ih/2)*2{scale},format=nv12"]
         return ["-re", "-f", "lavfi", "-i", f"testsrc2=s=1280x720:r={c.fps}", "-vf", f"format=nv12{scale}"]
+
+    def _target_size(self) -> Optional[tuple[int, int]]:
+        """Output size when downscaling is needed, else None."""
+        hmax = {"1440p": 1440, "1080p": 1080, "720p": 720}.get(self.cfg.resolution)
+        if not hmax:
+            return None
+        if self.crop:
+            w, h = self.crop[2], self.crop[3]
+        else:
+            from .games import monitors
+            mons = monitors()
+            if not mons:
+                return None
+            _, _, w, h = mons[min(self.monitor, len(mons) - 1)]
+        if h <= hmax:
+            return None
+        return _even(w * hmax / h), _even(hmax)
 
     def start(self, out: str, ring_dir: str = "", ring_count: int = 0):
         self.encoder = pick_encoder(self.cfg.encoder)
@@ -285,8 +351,9 @@ class VideoCapture:
         else:
             cmd += ["-f", "matroska", out]
         self.t_v0, self.err = None, []
+        flags = engine._NO_WINDOW | (0x00008000 if engine.IS_WIN else 0)    # ABOVE_NORMAL_PRIORITY_CLASS
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                     text=True, encoding="utf-8", errors="replace", creationflags=engine._NO_WINDOW)
+                                     text=True, encoding="utf-8", errors="replace", creationflags=flags)
         threading.Thread(target=self._read, daemon=True).start()
         threading.Thread(target=lambda: self.err.extend(self.proc.stderr), daemon=True).start()
 
@@ -401,6 +468,9 @@ class Recorder:
         self.rec: Optional[VideoCapture] = None
         self.rec_tmp = ""
         self.rec_started = 0.0
+        self.rec_game = None          # GameInfo of the current recording, if any
+        self.gpu_ok = True            # zero-copy GPU capture still worth trying
+        self.replay_game = None
         self._watch = None
         self._stop_watch = threading.Event()
 
@@ -455,26 +525,50 @@ class Recorder:
         return {k: t.level for k, t in self.tracks.items()}
 
     # ---- instant replay
-    def replay_on(self) -> bool:
+    def _launch(self, mon, crop, out: str, ring_dir: str = "", count: int = 0) -> "VideoCapture":
+        """Start a capture, trying GPU zero-copy -> GPU capture + CPU convert -> GDI."""
+        attempts = []
+        if self.backend == "ddagrab":
+            if self.gpu_ok:
+                attempts.append(("ddagrab", True))
+            attempts.append(("ddagrab", False))
+        attempts.append(("gdigrab", False) if self.backend != "test" else ("test", False))
+        cap = None
+        for backend, gpu in attempts:
+            if ring_dir:
+                for f in glob.glob(os.path.join(ring_dir, "*")):
+                    os.remove(f)
+            cap = VideoCapture(self.cfg, backend, mon, crop, gpu=gpu)
+            cap.start(out, ring_dir, count)
+            if cap.wait_started():
+                self.backend = backend
+                self.log(f"Capture: {backend}{' zero-copy' if cap.zero_copy else ''} · {cap.encoder}")
+                return cap
+            self.log(f"Capture mode {backend}{' (zero-copy)' if gpu else ''} failed: {cap.error_text()[:200]}")
+            cap.stop(2)
+            if gpu:
+                self.gpu_ok = False          # don't retry zero-copy this session
+        return cap
+
+    def _target(self, game):
+        """(monitor, crop) for a capture: follow the game in game mode, else the chosen display."""
+        if game is not None and self.cfg.capture_mode == "game":
+            from .games import crop_for
+            return game.monitor, crop_for(game)
+        return self.cfg.monitor, None
+
+    def replay_on(self, game=None) -> bool:
         if self.replay and self.replay.running():
             return True
+        self.replay_game = game
         self.ensure_audio()
         for t in self.tracks.values():
             t.set_ring(self.cfg.replay_seconds)
         self.replay_dir = tempfile.mkdtemp(prefix="killcam_replay_")
         count = int(math.ceil(self.cfg.replay_seconds / SEG)) + 3
-        self.replay = VideoCapture(self.cfg, self.backend)
-        self.replay.start("", self.replay_dir, count)
-        ok = self.replay.wait_started()
-        if not ok and self.backend == "ddagrab":              # e.g. no GPU / remote session -> GDI capture
-            self.log("Desktop Duplication failed, falling back to GDI capture")
-            self.replay.stop(2); self.backend = "gdigrab"
-            for f in glob.glob(os.path.join(self.replay_dir, "*")):
-                os.remove(f)
-            self.replay = VideoCapture(self.cfg, self.backend)
-            self.replay.start("", self.replay_dir, count)
-            ok = self.replay.wait_started()
-        if not ok:
+        mon, crop = self._target(game)
+        self.replay = self._launch(mon, crop, "", self.replay_dir, count)
+        if not self.replay.running():
             err = self.replay.error_text()
             self.replay_off()
             raise RuntimeError(f"Instant Replay couldn't start capturing the screen. {err}")
@@ -554,7 +648,8 @@ class Recorder:
                     wav = os.path.join(work, f"{name}.wav")
                     _write_wav(wav, tr.slice_wall(w0, keep), tr.sr)
                     audio.append((name, wav, 0.0, tr.sr))
-            out = os.path.join(self.cfg.out_folder(), _fmt_name("Replay", self.cfg.container))
+            g = self.replay_game.name if self.replay_game else ""
+            out = os.path.join(self.cfg.out_folder(g), _fmt_name(f"Replay - {g}" if g else "Replay", self.cfg.container))
             mux(vts, audio, out, keep, self.cfg.mic_gain, self.cfg.container)
             return out
         finally:
@@ -564,25 +659,18 @@ class Recorder:
     def recording(self) -> bool:
         return bool(self.rec and self.rec.running())
 
-    def start_recording(self):
+    def start_recording(self, game=None):
         if self.recording():
             return
+        self.rec_game = game
+        mon, crop = self._target(game)
         self.ensure_audio()
         self.rec_tmp = tempfile.mkdtemp(prefix="killcam_rec_")
         for name, tr in self.tracks.items():
             tr.start_file(os.path.join(self.rec_tmp, f"{name}.wav"))
-        self.rec = VideoCapture(self.cfg, self.backend)
-        self.rec.start(os.path.join(self.rec_tmp, "video.mkv"))
+        self.rec = self._launch(mon, crop, os.path.join(self.rec_tmp, "video.mkv"))
         self.rec_started = time.perf_counter()
-        ok = self.rec.wait_started()
-        if not ok and self.backend == "ddagrab":
-            self.log("Desktop Duplication failed, falling back to GDI capture")
-            self.rec.stop(2); self.backend = "gdigrab"
-            self.rec = VideoCapture(self.cfg, self.backend)
-            self.rec.start(os.path.join(self.rec_tmp, "video.mkv"))
-            self.rec_started = time.perf_counter()
-            ok = self.rec.wait_started()
-        if not ok:
+        if not self.rec.running():
             err = self.rec.error_text()
             self.rec.stop(2); self.rec = None
             for tr in self.tracks.values():
@@ -611,7 +699,8 @@ class Recorder:
             for name, (path, a0) in files.items():
                 off = ((cap.t_v0 or a0) - a0) + self.cfg.sync_offset     # seconds into the wav where video t=0 is
                 audio.append((name, path, off, self.tracks[name].sr if name in self.tracks else 48000))
-            out = os.path.join(self.cfg.out_folder(), _fmt_name("Recording", self.cfg.container))
+            g = self.rec_game.name if self.rec_game else ""
+            out = os.path.join(self.cfg.out_folder(g), _fmt_name(f"{g} Session" if g else "Recording", self.cfg.container))
             mux(vid, audio, out, dur, self.cfg.mic_gain, self.cfg.container)
             return out
         finally:
@@ -620,8 +709,10 @@ class Recorder:
     def status(self) -> dict:
         cap = self.rec if self.recording() else (self.replay if self.replay_active() else None)
         return {"recording": self.recording(), "elapsed": self.elapsed(), "replay": self.replay_active(),
+                "game": g.name if (g := (self.rec_game if self.recording() else
+                                         self.replay_game if self.replay_active() else None)) else "",
                 "fps": cap.fps if cap else 0.0, "drops": cap.drops if cap else 0,
-                "encoder": cap.encoder if cap else "", "levels": self.levels(), "backend": self.backend,
+                "encoder": (cap.encoder + (" · zero-copy" if cap.zero_copy else "")) if cap else "", "levels": self.levels(), "backend": self.backend,
                 "audio_errors": dict(self.audio_errors)}
 
     def shutdown(self):

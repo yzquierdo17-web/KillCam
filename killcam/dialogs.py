@@ -254,6 +254,17 @@ class SettingsDialog(QDialog):
         self.wm.setCurrentIndex(max(0, self.wm.findData(settings.get("whisper_model", "base"))))
         g.addRow("Speech model", self.wm)
         lay.addLayout(g)
+        lay.addWidget(section("Performance"))
+        h = QFormLayout()
+        self.proxy = QComboBox()
+        for lab, k in [("Auto — for 1440p+, HEVC/AV1 and high-bitrate videos", "auto"),
+                       ("Always — smoothest editing", "always"), ("Off — play originals", "off")]:
+            self.proxy.addItem(lab, k)
+        self.proxy.setCurrentIndex(max(0, self.proxy.findData(settings.get("proxy_mode", "auto"))))
+        self.proxy.setToolTip("Light 720p preview copies make playback and scrubbing smooth. "
+                              "Exports always use your full-quality originals.")
+        h.addRow("Preview proxies", self.proxy)
+        lay.addLayout(h)
         lay.addWidget(muted(f"Models and caches live in {engine.app_data_dir()}"))
         br = QHBoxLayout(); br.addStretch()
         c = QPushButton("Cancel"); c.clicked.connect(self.reject)
@@ -275,6 +286,7 @@ class SettingsDialog(QDialog):
         self.settings["api_key"] = self.key.text().strip()
         self.settings["ai_model"] = self.model.currentData()
         self.settings["whisper_model"] = self.wm.currentData()
+        self.settings["proxy_mode"] = self.proxy.currentData()
         self.accept()
 
 
