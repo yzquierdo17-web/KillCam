@@ -738,7 +738,20 @@ def detect_encoders() -> list[str]:
     return ok
 
 
+HW_ACCEL = [True]          # Settings → Performance → Hardware acceleration
+
+
+def gpu_name() -> str:
+    """Friendly name of the GPU encoder family available here, or ''."""
+    avail = detect_encoders()
+    for e, n in (("h264_nvenc", "NVIDIA NVENC"), ("h264_amf", "AMD AMF"), ("h264_qsv", "Intel Quick Sync")):
+        if e in avail:
+            return n
+    return ""
+
+
 def choose_encoder(vcodec: str, use_gpu: bool = True) -> str:
+    use_gpu = use_gpu and HW_ACCEL[0]
     avail = detect_encoders()
     label, gpus, cpus = VCODECS.get(vcodec, VCODECS["h264"])
     for e in (gpus if use_gpu else []) + cpus:

@@ -264,6 +264,23 @@ class SettingsDialog(QDialog):
         self.proxy.setToolTip("Light 720p preview copies make playback and scrubbing smooth. "
                               "Exports always use your full-quality originals.")
         h.addRow("Preview proxies", self.proxy)
+        gpu = engine.gpu_name()
+        self.hw = QCheckBox(f"Hardware acceleration — {gpu}" if gpu else "Hardware acceleration (no GPU encoder found)")
+        self.hw.setChecked(settings.get("hw_accel", True))
+        self.hw.setToolTip("Uses your graphics card to record, export, decode previews and scan for moments. "
+                           "Much faster and lighter on your CPU while you game.")
+        h.addRow("", self.hw)
+        self.renc = QComboBox()
+        self.renc.addItem("Auto — best GPU encoder", "auto")
+        for e in engine.detect_encoders():
+            if e.startswith("h264") or e.startswith("hevc") or e.startswith("av1_"):
+                if e in ("libx264",) or not e.startswith("lib"):
+                    self.renc.addItem(engine.ENCODERS.get(e, e), e)
+        self.renc.addItem(engine.ENCODERS.get("libx264", "CPU (x264)"), "libx264")
+        self.renc.setCurrentIndex(max(0, self.renc.findData(settings.get("rec", {}).get("encoder", "auto"))))
+        self.renc.setEnabled(self.hw.isChecked())
+        self.hw.toggled.connect(self.renc.setEnabled)
+        h.addRow("Recording encoder", self.renc)
         lay.addLayout(h)
         lay.addWidget(muted(f"Models and caches live in {engine.app_data_dir()}"))
         br = QHBoxLayout(); br.addStretch()
@@ -287,6 +304,8 @@ class SettingsDialog(QDialog):
         self.settings["ai_model"] = self.model.currentData()
         self.settings["whisper_model"] = self.wm.currentData()
         self.settings["proxy_mode"] = self.proxy.currentData()
+        self.settings["hw_accel"] = self.hw.isChecked()
+        self.settings.setdefault("rec", {})["encoder"] = self.renc.currentData() if self.hw.isChecked() else "libx264"
         self.accept()
 
 

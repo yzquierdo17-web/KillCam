@@ -766,7 +766,14 @@ class RecordPanel(Panel):
         from . import recorder as R
         self.R = R
         self._loading = False
-        cfgd = win.settings.get("rec", {})
+        cfgd = dict(win.settings.get("rec", {}))
+        if not win.settings.get("hotkeys_v2"):        # 3.2.10: default hotkeys moved to Alt+F9 / Alt+F10
+            if cfgd.get("hotkey_record", "F9") == "F9":
+                cfgd["hotkey_record"] = "Alt+F9"
+            if cfgd.get("hotkey_replay", "F10") == "F10":
+                cfgd["hotkey_replay"] = "Alt+F10"
+            win.settings["hotkeys_v2"] = True
+            win.settings["rec"] = cfgd
         self.cfg = R.RecConfig(**{k: v for k, v in cfgd.items() if k in R.RecConfig.__dataclass_fields__})
 
         # ---- live card
@@ -778,6 +785,12 @@ class RecordPanel(Panel):
                                                                   "font-size:11pt;color:#FF6B6B;font-weight:700;")
         top.addWidget(self.timer_lbl)
         cl.addLayout(top)
+        # live view of exactly what's being captured
+        self.preview = QLabel("Nothing is being captured"); self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setMinimumHeight(150); self.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.preview.setStyleSheet("background:#07080B;border-radius:8px;color:#5A5D6A;")
+        self.preview.setToolTip("Live view of what Killcam is capturing (updates every second)")
+        cl.addWidget(self.preview)
         self.rec_btn = text_button("Start recording", "record", win.toggle_recording, "accent")
         self.rec_btn.setMinimumHeight(42); cl.addWidget(self.rec_btn)
         rr = QHBoxLayout()
@@ -806,7 +819,9 @@ class RecordPanel(Panel):
         self.auto_clip.setToolTip("Kill streaks, multi-kills, wins, headshots and big fights — saved as separate clips")
         self.keep = QCheckBox("Keep the full session video")
         self.anyfs = QCheckBox("Treat any fullscreen app as a game")
-        for w in (self.auto_rec, self.auto_rep, self.auto_clip, self.keep, self.anyfs):
+        self.badge = QCheckBox("Show REC indicator on screen (not recorded)")
+        self.livep = QCheckBox("Live preview of what's being captured")
+        for w in (self.auto_rec, self.auto_rep, self.auto_clip, self.keep, self.anyfs, self.badge, self.livep):
             gl.addWidget(w)
         ar = QHBoxLayout(); ar.addWidget(muted("Max clips per session", False)); self.maxc = QSpinBox(); self.maxc.setRange(1, 50)
         ar.addWidget(self.maxc); ar.addStretch(); gl.addLayout(ar)
@@ -848,7 +863,7 @@ class RecordPanel(Panel):
         self.rlen = Chips([("15s", 15), ("30s", 30), ("1m", 60), ("2m", 120), ("5m", 300)], self.cfg.replay_seconds)
         self.hk_rec = QLineEdit(); self.hk_rep = QLineEdit()
         for w in (self.hk_rec, self.hk_rep):
-            w.setPlaceholderText("e.g. F9 or Ctrl+Shift+R")
+            w.setPlaceholderText("e.g. Alt+F9 or Ctrl+Shift+R")
         h.addRow("Replay length", self.rlen); h.addRow("Record hotkey", self.hk_rec); h.addRow("Save replay hotkey", self.hk_rep)
         self.lay.addLayout(h)
         self.lay.addWidget(section("Saving"))
@@ -871,7 +886,7 @@ class RecordPanel(Panel):
 
         for w in (self.fps, self.qual, self.rlen, self.cont, self.mode):
             w.changed.connect(self._apply)
-        for w in (self.auto_rec, self.auto_rep, self.auto_clip, self.keep, self.anyfs):
+        for w in (self.auto_rec, self.auto_rep, self.auto_clip, self.keep, self.anyfs, self.badge, self.livep):
             w.toggled.connect(self._apply)
         self.maxc.valueChanged.connect(self._apply)
         self.res.currentIndexChanged.connect(self._apply)
@@ -900,7 +915,8 @@ class RecordPanel(Panel):
         self.cursor.setChecked(c.cursor); self.game.setChecked(c.game_audio); self.mic.setChecked(c.mic)
         self.mode.set_value(c.capture_mode); self.auto_rec.setChecked(c.auto_record); self.auto_rep.setChecked(c.auto_replay)
         self.auto_clip.setChecked(c.auto_clip); self.keep.setChecked(c.keep_session); self.anyfs.setChecked(c.any_fullscreen)
-        self.maxc.setValue(c.max_clips)
+        self.maxc.setValue(c.max_clips); self.badge.setChecked(c.show_badge); self.livep.setChecked(c.live_preview)
+        self._was_auto = c.auto_record
         self.micg.setValue(c.mic_gain); self.sync.setValue(c.sync_offset); self.rlen.set_value(c.replay_seconds)
         self.hk_rec.setText(c.hotkey_record); self.hk_rep.setText(c.hotkey_replay)
         self.folder.setText(c.out_folder()); self.cont.set_value(c.container); self.autohl.setChecked(c.auto_highlights)
@@ -923,6 +939,8 @@ class RecordPanel(Panel):
         c.capture_mode = self.mode.value() or "game"; c.auto_record = self.auto_rec.isChecked()
         c.auto_replay = self.auto_rep.isChecked(); c.auto_clip = self.auto_clip.isChecked()
         c.keep_session = self.keep.isChecked(); c.any_fullscreen = self.anyfs.isChecked(); c.max_clips = self.maxc.value()
+        was_auto = getattr(self, "_was_auto", c.auto_record)
+        c.show_badge = self.badge.isChecked(); c.live_preview = self.livep.isChecked()
         for le, attr in ((self.hk_rec, "hotkey_record"), (self.hk_rep, "hotkey_replay")):
             t = le.text().strip()
             if t and hotkeys.parse(t) is None:
@@ -931,6 +949,9 @@ class RecordPanel(Panel):
                 setattr(c, attr, t)
         self.win.settings["rec"] = asdict_safe(c); self.win._save_settings()
         self.win.apply_rec_config()
+        if c.auto_record and not was_auto:
+            self.win.auto_record_enabled()           # game already running? start its session now
+        self._was_auto = c.auto_record
         self.keys_lbl.setText(f"Hotkeys work in-game:  {c.hotkey_record} record  ·  {c.hotkey_replay} save replay")
 
     def _add_game(self):
@@ -940,6 +961,11 @@ class RecordPanel(Panel):
             name = os.path.splitext(os.path.basename(f))[0].replace("-Win64-Shipping", "")
             self.cfg.custom_games[exe] = name
             self._apply(); self.win.toast(f"{name} will be detected as a game", "ok")
+
+    def show_preview(self, pm):
+        if pm is not None and not pm.isNull():
+            self.preview.setPixmap(pm.scaled(self.preview.width(), self.preview.height(), Qt.KeepAspectRatio,
+                                             Qt.SmoothTransformation))
 
     def show_game(self, game):
         if game:
@@ -986,6 +1012,8 @@ class RecordPanel(Panel):
             self.health.setText(f"{st['fps']:.0f} fps · {st['drops']} dropped · {engine.ENCODERS.get(st['encoder'], st['encoder'])}")
         else:
             self.health.setText("")
+        if not (rec or rep):
+            self.preview.clear(); self.preview.setText("Nothing is being captured")
         errs = st.get("audio_errors") or {}
         self.note.setText(" ".join(f"⚠ {k} audio: {v[:120]}" for k, v in errs.items()))
 

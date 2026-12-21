@@ -5,7 +5,7 @@ Turn hours of Warzone, BO6 or any other gameplay into finished edits for TikTok,
 **Download:** grab `KillcamSetup-x.y.z.exe` from [Releases](../../releases). FFmpeg and the speech model engine are included.
 
 ## 🔴 Record
-- **Record** the whole session (**F9**), or arm **Instant Replay** and press **F10** after a great play to save the last 15 s–5 min. The hotkeys work in-game.
+- **Record** the whole session (**Alt+F9**), or arm **Instant Replay** and press **Alt+F10** after a great play to save the last 15 s–5 min. The hotkeys work in-game.
 - Uses the same Desktop Duplication capture as OBS, with NVIDIA, AMD or Intel GPU encoding at 30, 60 or 120 fps, at native resolution or 1440p, 1080p or 720p.
 - Game audio and your mic are recorded on separate tracks (Mix, Game and Mic). Highlights listen to the game track and captions transcribe only your voice.
 - A tray icon, a REC indicator and live audio meters show what's happening. Saved clips land in Media automatically, and full recordings get scanned for highlights.
@@ -71,7 +71,7 @@ Projects autosave every 30 seconds and recover after a crash. Undo and redo cove
 | Alt+1…6 | Switch panels |
 | Ctrl+L | Ask Claude |
 | Ctrl+E | Export |
-| F9 / F10 | Record / save Instant Replay (in-game, changeable) |
+| Alt+F9 / Alt+F10 | Record / save Instant Replay (in-game, changeable) |
 | Ctrl+Shift+R | Start / stop recording |
 
 ## Code

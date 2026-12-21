@@ -167,6 +167,10 @@ class MainWindow(QMainWindow, ToastHost):
         self.game = None              # currently detected game
         self._proxy_jobs: set[str] = set()
         self._was_recording = False
+        self._preview_tick = 0
+        self.apply_hw_accel()
+        from .overlay import RecBadge
+        self.badge = RecBadge()
         self._session_auto = False    # recording was started by the game watcher
         self._game_gone = 0
         self.panels = {"record": RecordPanel(self), "library": LibraryPanel(self), "media": MediaPanel(self), "highlights": HighlightsPanel(self), "ai": AIPanel(self),
@@ -477,6 +481,11 @@ class MainWindow(QMainWindow, ToastHost):
 
     def _capture_saved(self, path):
         self._beep()
+        if self.panels["record"].cfg.show_badge:
+            from .games import monitors
+            m = monitors()
+            self.badge.flash("Replay saved" if os.path.basename(path).startswith("Replay") else "Recording saved",
+                             m[0] if m else None)
         self.add_media(path, open_it=False)
         name = os.path.basename(path)
         self.toast(f"Saved {name} — added to Media", "ok", 4500)
@@ -496,6 +505,20 @@ class MainWindow(QMainWindow, ToastHost):
         if not self.recorder:
             return
         st = self.recorder.status()
+        cfg = self.panels["record"].cfg
+        area = self.recorder.capture_area() if (st["recording"] or st["replay"]) else None
+        if st["recording"] and cfg.show_badge:
+            self.badge.show_rec(st["elapsed"], area[0] if area else None)
+        else:
+            self.badge.stop()
+        self._preview_tick = (self._preview_tick + 1) % 4             # 4 x 250 ms = once a second
+        if (area and cfg.live_preview and self._preview_tick == 0 and self.isVisible() and not self.isMinimized()
+                and self.panel_stack.currentWidget() is self.panels["record"]):
+            try:
+                from .overlay import grab_preview
+                self.panels["record"].show_preview(grab_preview(area[0], area[1], 560))
+            except Exception:
+                pass
         if st["recording"] and not self._was_recording:
             self.monitor.player.pause()            # free the GPU decoder for the game while recording
         self._was_recording = st["recording"]
@@ -553,6 +576,22 @@ class MainWindow(QMainWindow, ToastHost):
                 rec.replay_off()
         elif g:
             self.game = g                           # refresh window rect / monitor
+
+    def apply_hw_accel(self):
+        hw = bool(self.settings.get("hw_accel", True))
+        engine.HW_ACCEL[0] = hw
+        from . import moments
+        moments._GPU_DECODE_OK[0] = hw and engine.IS_WIN
+        if self.recorder:
+            self.recorder.gpu_ok = hw
+
+    def auto_record_enabled(self):
+        """Auto-record was just switched on: if a game is already running, record this session now."""
+        g, rec = self.game, self._get_recorder()
+        if g and not rec.recording() and not self._rec_busy:
+            self._session_auto = True
+            self._run_rec(lambda: rec.start_recording(g), lambda _: (self._beep(), self.toast(
+                f"Recording your {g.name} session — it stops when you quit the game", "error", 4000)))
 
     def process_session(self, path, game="", delete_after=False, panel=None):
         """Find best moments in a recording and save them as clips (background)."""
@@ -854,7 +893,13 @@ class MainWindow(QMainWindow, ToastHost):
     def open_settings(self):
         d = SettingsDialog(self.settings, self)
         if d.exec():
+            self.apply_hw_accel()
+            rp = self.panels["record"]
+            rp.cfg.encoder = self.settings.get("rec", {}).get("encoder", "auto")
+            from .panels import asdict_safe
+            self.settings["rec"] = asdict_safe(rp.cfg)
             self._save_settings(); self.panels["ai"].refresh(); self.panels["captions"].refresh()
+            self.apply_rec_config()
             self.toast("Settings saved", "ok", 1500)
 
     # ======================================================== files
@@ -1164,7 +1209,12 @@ def main():
         except Exception:
             pass
     if engine.IS_WIN:
-        os.environ.setdefault("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", "d3d11va,dxva2,cuda,qsv")
+        try:
+            with open(os.path.join(engine.app_data_dir(), "settings.json"), encoding="utf-8") as f:
+                hw = json.load(f).get("hw_accel", True)
+        except Exception:
+            hw = True
+        os.environ.setdefault("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", "d3d11va,dxva2,cuda,qsv" if hw else "")
         os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
     app = QApplication(sys.argv)
     app.setApplicationName(APP)

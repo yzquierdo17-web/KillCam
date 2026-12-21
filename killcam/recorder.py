@@ -51,8 +51,8 @@ class RecConfig:
     folder: str = ""
     container: str = "mp4"                # mp4 | mkv
     sync_offset: float = 0.0              # + delays audio (s)
-    hotkey_record: str = "F9"
-    hotkey_replay: str = "F10"
+    hotkey_record: str = "Alt+F9"
+    hotkey_replay: str = "Alt+F10"
     auto_highlights: bool = True
     capture_mode: str = "game"            # game (follow the running game) | display
     auto_record: bool = False             # record full game sessions automatically
@@ -62,6 +62,8 @@ class RecConfig:
     max_clips: int = 12
     any_fullscreen: bool = True           # treat unknown fullscreen apps as games
     custom_games: dict = field(default_factory=dict)   # exe -> name
+    show_badge: bool = True               # on-screen REC indicator (never recorded)
+    live_preview: bool = True             # live thumbnail of what's being captured
 
     def out_folder(self, game: str = "") -> str:
         f = self.folder or os.path.join(os.path.expanduser("~"), "Videos", "Killcam")
@@ -243,6 +245,8 @@ def _even(x: float) -> int:
 
 
 def pick_encoder(pref: str = "auto") -> str:
+    if not engine.HW_ACCEL[0]:
+        return "libx264"
     encs = engine.detect_encoders()
     if pref != "auto" and pref in encs:
         return pref
@@ -525,6 +529,16 @@ class Recorder:
         return {k: t.level for k, t in self.tracks.items()}
 
     # ---- instant replay
+    def capture_area(self):
+        """(monitor rect in physical px, crop or None) of the active capture, for previews/overlays."""
+        cap = self.rec if self.recording() else (self.replay if self.replay_active() else None)
+        if cap is None:
+            return None
+        from .games import monitors
+        mons = monitors()
+        mr = mons[min(cap.monitor, len(mons) - 1)] if mons else None
+        return mr, cap.crop
+
     def _launch(self, mon, crop, out: str, ring_dir: str = "", count: int = 0) -> "VideoCapture":
         """Start a capture, trying GPU zero-copy -> GPU capture + CPU convert -> GDI."""
         attempts = []
