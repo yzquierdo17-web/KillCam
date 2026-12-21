@@ -9,9 +9,14 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -62,7 +67,8 @@ jobs:
         run: |
           $env:KILLCAM_SELFTEST_LOG = "$PWD\selftest.txt"
           $env:QT_QPA_PLATFORM = "offscreen"
-          $p = Start-Process dist\Killcam\Killcam.exe -ArgumentList "--selftest" -Wait -PassThru
+          $p = Start-Process dist\Killcam\Killcam.exe -ArgumentList "--selftest" -PassThru
+          if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force; if (Test-Path selftest.txt) { Get-Content selftest.txt }; throw "Self-test timed out" }
           if (Test-Path selftest.txt) { Get-Content selftest.txt }
           if ($p.ExitCode -ne 0) { throw "Self-test failed (exit $($p.ExitCode))" }
 

@@ -63,7 +63,8 @@ os.makedirs(CACHE_DIR, exist_ok=True)
 
 
 def _run(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, creationflags=_NO_WINDOW, **kw)
+    # stdin=DEVNULL: a windowed .exe has no console handles; inheriting them crashes subprocess on Windows
+    return subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, creationflags=_NO_WINDOW, **kw)
 
 
 # ======================================================================= presets
@@ -664,8 +665,9 @@ def run_export(project: Project, out_path: str,
     plan = build_export(project, out_path)
     t_start = time.time()
     try:
-        proc = subprocess.Popen(plan.cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, creationflags=_NO_WINDOW)
+        proc = subprocess.Popen(plan.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                                creationflags=_NO_WINDOW)
         err: list[str] = []
         th = threading.Thread(target=lambda: err.extend(proc.stderr), daemon=True)
         th.start()

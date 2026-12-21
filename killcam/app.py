@@ -41,7 +41,7 @@ QUALITY = [("Maximum", 16), ("High", 19), ("Balanced", 22), ("Small file", 26)]
 def open_folder(path):
     folder = path if os.path.isdir(path) else os.path.dirname(path)
     if engine.IS_WIN:
-        subprocess.Popen(["explorer", "/select,", os.path.normpath(path)]) if os.path.isfile(path) \
+        subprocess.Popen(["explorer", "/select,", os.path.normpath(path)], stdin=subprocess.DEVNULL) if os.path.isfile(path) \
             else os.startfile(folder)  # type: ignore[attr-defined]
     else:
         QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
@@ -1054,7 +1054,15 @@ def resource(name: str) -> str:
 
 def main():
     if "--selftest" in sys.argv:
-        return selftest()
+        try:
+            return selftest()
+        except Exception:
+            import traceback
+            log = os.environ.get("KILLCAM_SELFTEST_LOG")
+            if log:
+                with open(log, "w", encoding="utf-8") as f:
+                    f.write("SELFTEST ERROR\n" + traceback.format_exc())
+            return 2
     if engine.IS_WIN:
         try:
             import ctypes
