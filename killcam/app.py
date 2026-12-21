@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import copy
 import json
+import time
 import os
 import subprocess
 import sys
 
 from PySide6.QtCore import Qt, QSize, QTimer, QUrl
-from PySide6.QtGui import QAction, QKeySequence, QIcon, QShortcut, QDesktopServices
+from PySide6.QtGui import QAction, QKeySequence, QIcon, QShortcut, QDesktopServices, QPixmap
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFileDialog, QPushButton,
                                QSystemTrayIcon, QMenu,
                                QComboBox, QDoubleSpinBox, QMessageBox, QSplitter, QStackedWidget, QToolButton,
@@ -515,8 +516,14 @@ class MainWindow(QMainWindow, ToastHost):
         if (area and cfg.live_preview and self._preview_tick == 0 and self.isVisible() and not self.isMinimized()
                 and self.panel_stack.currentWidget() is self.panels["record"]):
             try:
-                from .overlay import grab_preview
-                self.panels["record"].show_preview(grab_preview(area[0], area[1], 560))
+                pm = None
+                thumb = area[2]
+                if thumb and os.path.exists(thumb) and time.time() - os.path.getmtime(thumb) < 4:
+                    pm = QPixmap(thumb)                     # the actual encoded picture
+                if pm is None or pm.isNull():
+                    from .overlay import grab_preview
+                    pm = grab_preview(area[0], area[1], 560)
+                self.panels["record"].show_preview(pm)
             except Exception:
                 pass
         if st["recording"] and not self._was_recording:

@@ -12,7 +12,7 @@ Turn hours of Warzone, BO6 or any other gameplay into finished edits for TikTok,
 
 ## 🎮 Game capture & auto sessions (3.2)
 - Detects the running game (CoD, Warzone, Delta Force, Valorant, Apex, Fortnite, CS2… or any fullscreen app; add your own .exe).
-- **Follow the game**: records the game's monitor, and crops to the game window when it's windowed.
+- **Follow the game**: true game capture (Windows Graphics Capture) — records only the game window, even with Killcam or other windows on top. Falls back to screen capture automatically.
 - **Auto-record full sessions**: starts when the game launches, stops when you quit; saved to `Videos\Killcam\<Game>\`.
 - **Best-moment clipping**: after a session Killcam reads the kill feed, medals and victory screens (DOUBLE/TRIPLE KILL, kill streaks, HEADSHOT, VICTORY/WINNER) plus gunfire audio, then saves each play as its own clip in `<session> - Highlights\`.
 - **Library**: sessions per game with their moments → Edit moments, Auto montage, Quick share (Discord <10 MB, Shorts 9:16, YouTube).

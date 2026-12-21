@@ -1009,7 +1009,7 @@ class RecordPanel(Panel):
         lv = st.get("levels", {})
         self.game_lvl.set_level(lv.get("Game", 0)); self.mic_lvl.set_level(lv.get("Mic", 0))
         if rec or rep:
-            self.health.setText(f"{st['fps']:.0f} fps · {st['drops']} dropped · {engine.ENCODERS.get(st['encoder'], st['encoder'])}")
+            self.health.setText(f"{st['fps']:.0f} fps · {st['drops']} dropped · {' · '.join([engine.ENCODERS.get(st['encoder'].split(' · ')[0], st['encoder'].split(' · ')[0])] + st['encoder'].split(' · ')[1:])}")
         else:
             self.health.setText("")
         if not (rec or rep):

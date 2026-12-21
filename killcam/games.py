@@ -46,6 +46,7 @@ class GameInfo:
     monitor: int                          # index into monitors()
     mon_rect: tuple[int, int, int, int]
     fullscreen: bool
+    hwnd: int = 0                         # game window, for window capture (Windows Graphics Capture)
 
 
 def monitors() -> list[tuple[int, int, int, int]]:
@@ -149,7 +150,7 @@ def detect(extra: Optional[dict] = None, any_fullscreen: bool = True) -> Optiona
         if require_full and not full:
             continue
         name = known.get(exe) or os.path.splitext(exe)[0].replace("-win64-shipping", "").replace("_", " ").title()
-        return GameInfo(name, exe, pid, rect, mi, mr, full)
+        return GameInfo(name, exe, pid, rect, mi, mr, full, int(hwnd or 0))
     return None
 
 

@@ -235,9 +235,20 @@ def ddagrab_available() -> bool:
 
 
 @functools.lru_cache(maxsize=None)
-def has_filter(name: str) -> bool:
+def filter_help(name: str) -> str:
+    if not engine.IS_WIN and name == "gfxcapture":
+        return ""
     r = engine._run([engine.FFMPEG, "-hide_banner", "-h", f"filter={name}"])
-    return name.encode() in r.stdout and b"Unknown filter" not in r.stdout + r.stderr
+    out = (r.stdout + r.stderr).decode(errors="ignore")
+    return "" if ("Unknown filter" in out or name not in out) else out
+
+
+def has_filter(name: str) -> bool:
+    return bool(filter_help(name))
+
+
+def has_option(filt: str, opt: str) -> bool:
+    return f" {opt} " in filter_help(filt) or f"\n  {opt} " in filter_help(filt)
 
 
 def _even(x: float) -> int:
@@ -274,10 +285,14 @@ class VideoCapture:
     """One FFmpeg capture process writing either a single MKV or a replay ring of TS segments."""
 
     def __init__(self, cfg: RecConfig, backend: str, monitor: Optional[int] = None,
-                 crop: Optional[tuple[int, int, int, int]] = None, window_title: str = "", gpu: bool = True):
+                 crop: Optional[tuple[int, int, int, int]] = None, window_title: str = "", gpu: bool = True,
+                 hwnd: int = 0, win_size: Optional[tuple[int, int]] = None, thumb: str = ""):
         self.cfg, self.backend = cfg, backend
         self.gpu = gpu                  # zero-copy: frames stay on the GPU from capture to encoder
         self.zero_copy = False
+        self.hwnd = hwnd                # gfxcapture: record only this window, even if others cover it
+        self.win_size = win_size
+        self.thumb = thumb              # live preview JPEG, rewritten once a second (filter_complex backends)
         self.monitor = cfg.monitor if monitor is None else monitor
         self.crop = crop
         self.window_title = window_title
@@ -292,24 +307,17 @@ class VideoCapture:
     def _input(self) -> list[str]:
         c = self.cfg
         scale = {"1440p": ",scale=-2:1440", "1080p": ",scale=-2:1080", "720p": ",scale=-2:720"}.get(c.resolution, "")
+        if self.backend == "gfxcapture":
+            grab = (f"gfxcapture=hwnd={self.hwnd}:max_framerate={c.fps}:capture_cursor={int(c.cursor)}"
+                    + (":display_border=0" if has_option("gfxcapture", "display_border") else ""))
+            return self._gpu_graph(grab, scale)
         if self.backend == "ddagrab":
             area = ""
             if self.crop:
                 x, y, w, h = self.crop
                 area = f":offset_x={x}:offset_y={y}:video_size={w}x{h}"
             grab = f"ddagrab=output_idx={self.monitor}:framerate={c.fps}:draw_mouse={int(c.cursor)}{area}"
-            # Zero-copy: NVENC / AMF read Desktop Duplication's D3D11 textures directly, so no frame is
-            # ever copied to system memory or converted on the CPU — far less load while you play.
-            if self.gpu and self.encoder.endswith(("nvenc", "amf")):
-                tgt = self._target_size()
-                if tgt is None:
-                    self.zero_copy = True
-                    return ["-filter_complex", f"{grab}[v]", "-map", "[v]"]
-                if has_filter("scale_d3d11"):
-                    self.zero_copy = True
-                    return ["-filter_complex", f"{grab},scale_d3d11=width={tgt[0]}:height={tgt[1]}[v]", "-map", "[v]"]
-            self.zero_copy = False
-            return ["-filter_complex", f"{grab},hwdownload,format=bgra{scale},format=nv12[v]", "-map", "[v]"]
+            return self._gpu_graph(grab, scale)
         if self.backend == "gdigrab":
             src = ["-i", "desktop"]
             if self.crop:
@@ -322,12 +330,37 @@ class VideoCapture:
                     "-vf", f"pad=ceil(iw/2)*2:ceil(ih/2)*2{scale},format=nv12"]
         return ["-re", "-f", "lavfi", "-i", f"testsrc2=s=1280x720:r={c.fps}", "-vf", f"format=nv12{scale}"]
 
+    def _gpu_graph(self, grab: str, scale: str) -> list[str]:
+        """Graph for a D3D11 source. Zero-copy: NVENC / AMF read the captured D3D11 textures directly, so no
+        frame is copied to system memory or converted on the CPU — far less load while you play."""
+        thumb_tail = ""
+        if self.thumb:
+            thumb_tail = ";[pv]fps=1,{dl}scale=480:-2,format=yuvj420p[p]"
+        if self.gpu and self.encoder.endswith(("nvenc", "amf")):
+            tgt = self._target_size()
+            if tgt is None:
+                self.zero_copy = True
+                return self._with_thumb(f"{grab}", thumb_tail.replace("{dl}", "hwdownload,format=bgra,"))
+            if has_filter("scale_d3d11"):
+                self.zero_copy = True
+                self.thumb = ""                                     # sw format after scale_d3d11 is unknown
+                return ["-filter_complex", f"{grab},scale_d3d11=width={tgt[0]}:height={tgt[1]}[v]", "-map", "[v]"]
+        self.zero_copy = False
+        return self._with_thumb(f"{grab},hwdownload,format=bgra{scale},format=nv12", thumb_tail.replace("{dl}", ""))
+
+    def _with_thumb(self, chain: str, thumb_tail: str) -> list[str]:
+        if not self.thumb:
+            return ["-filter_complex", f"{chain}[v]", "-map", "[v]"]
+        return ["-filter_complex", f"{chain},split[v][pv]{thumb_tail}", "-map", "[v]"]
+
     def _target_size(self) -> Optional[tuple[int, int]]:
         """Output size when downscaling is needed, else None."""
         hmax = {"1440p": 1440, "1080p": 1080, "720p": 720}.get(self.cfg.resolution)
         if not hmax:
             return None
-        if self.crop:
+        if self.win_size:
+            w, h = self.win_size
+        elif self.crop:
             w, h = self.crop[2], self.crop[3]
         else:
             from .games import monitors
@@ -354,6 +387,8 @@ class VideoCapture:
                     os.path.join(ring_dir, "seg%03d.ts")]
         else:
             cmd += ["-f", "matroska", out]
+        if self.thumb and "[p]" in " ".join(cmd):
+            cmd += ["-map", "[p]", "-c:v", "mjpeg", "-q:v", "6", "-update", "1", "-f", "image2", self.thumb]
         self.t_v0, self.err = None, []
         flags = engine._NO_WINDOW | (0x00008000 if engine.IS_WIN else 0)    # ABOVE_NORMAL_PRIORITY_CLASS
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -474,6 +509,9 @@ class Recorder:
         self.rec_started = 0.0
         self.rec_game = None          # GameInfo of the current recording, if any
         self.gpu_ok = True            # zero-copy GPU capture still worth trying
+        self.gpu_ok_gfx = True
+        self.gfx_ok = True            # Windows Graphics Capture (game window only) still worth trying
+        self.thumb_ok = True
         self.replay_game = None
         self._watch = None
         self._stop_watch = threading.Event()
@@ -537,11 +575,20 @@ class Recorder:
         from .games import monitors
         mons = monitors()
         mr = mons[min(cap.monitor, len(mons) - 1)] if mons else None
-        return mr, cap.crop
+        return mr, cap.crop, cap.thumb
 
-    def _launch(self, mon, crop, out: str, ring_dir: str = "", count: int = 0) -> "VideoCapture":
-        """Start a capture, trying GPU zero-copy -> GPU capture + CPU convert -> GDI."""
+    def live_thumb(self) -> str:
+        return os.path.join(tempfile.gettempdir(), f"killcam_live_{os.getpid()}.jpg")
+
+    def _launch(self, mon, crop, out: str, ring_dir: str = "", count: int = 0, hwnd: int = 0,
+                win_size=None) -> "VideoCapture":
+        """Start a capture. Order: game window capture (zero-copy, then CPU convert) -> screen capture
+        (zero-copy, then CPU convert) -> GDI. Each failure is remembered for the session."""
         attempts = []
+        if hwnd and self.gfx_ok and self.backend == "ddagrab" and has_filter("gfxcapture"):
+            if self.gpu_ok_gfx:
+                attempts.append(("gfxcapture", True))
+            attempts.append(("gfxcapture", False))
         if self.backend == "ddagrab":
             if self.gpu_ok:
                 attempts.append(("ddagrab", True))
@@ -549,27 +596,39 @@ class Recorder:
         attempts.append(("gdigrab", False) if self.backend != "test" else ("test", False))
         cap = None
         for backend, gpu in attempts:
-            if ring_dir:
-                for f in glob.glob(os.path.join(ring_dir, "*")):
-                    os.remove(f)
-            cap = VideoCapture(self.cfg, backend, mon, crop, gpu=gpu)
-            cap.start(out, ring_dir, count)
-            if cap.wait_started():
-                self.backend = backend
-                self.log(f"Capture: {backend}{' zero-copy' if cap.zero_copy else ''} · {cap.encoder}")
-                return cap
-            self.log(f"Capture mode {backend}{' (zero-copy)' if gpu else ''} failed: {cap.error_text()[:200]}")
-            cap.stop(2)
-            if gpu:
+            for with_thumb in ((True, False) if (self.thumb_ok and backend in ("gfxcapture", "ddagrab")) else (False,)):
+                if ring_dir:
+                    for f in glob.glob(os.path.join(ring_dir, "*")):
+                        os.remove(f)
+                cap = VideoCapture(self.cfg, backend, mon, None if backend == "gfxcapture" else crop, gpu=gpu,
+                                   hwnd=hwnd, win_size=win_size if backend == "gfxcapture" else None,
+                                   thumb=self.live_thumb() if with_thumb else "")
+                cap.start(out, ring_dir, count)
+                if cap.wait_started():
+                    if backend in ("ddagrab", "gdigrab", "test"):
+                        self.backend = backend
+                    self.log(f"Capture: {backend}{' zero-copy' if cap.zero_copy else ''} · {cap.encoder}")
+                    return cap
+                self.log(f"Capture {backend}{' zero-copy' if gpu else ''}{' +preview' if with_thumb else ''} "
+                         f"failed: {cap.error_text()[:200]}")
+                cap.stop(2)
+                if with_thumb:
+                    continue                 # same mode again without the preview output
+            if backend == "gfxcapture":
+                if gpu:
+                    self.gpu_ok_gfx = False
+                else:
+                    self.gfx_ok = False      # window capture unavailable here: use screen capture
+            elif gpu:
                 self.gpu_ok = False          # don't retry zero-copy this session
         return cap
 
     def _target(self, game):
-        """(monitor, crop) for a capture: follow the game in game mode, else the chosen display."""
+        """(monitor, crop, hwnd, window size) for a capture: follow the game in game mode, else the display."""
         if game is not None and self.cfg.capture_mode == "game":
             from .games import crop_for
-            return game.monitor, crop_for(game)
-        return self.cfg.monitor, None
+            return game.monitor, crop_for(game), getattr(game, "hwnd", 0), (game.rect[2], game.rect[3])
+        return self.cfg.monitor, None, 0, None
 
     def replay_on(self, game=None) -> bool:
         if self.replay and self.replay.running():
@@ -580,8 +639,8 @@ class Recorder:
             t.set_ring(self.cfg.replay_seconds)
         self.replay_dir = tempfile.mkdtemp(prefix="killcam_replay_")
         count = int(math.ceil(self.cfg.replay_seconds / SEG)) + 3
-        mon, crop = self._target(game)
-        self.replay = self._launch(mon, crop, "", self.replay_dir, count)
+        mon, crop, hwnd, wsize = self._target(game)
+        self.replay = self._launch(mon, crop, "", self.replay_dir, count, hwnd, wsize)
         if not self.replay.running():
             err = self.replay.error_text()
             self.replay_off()
@@ -677,12 +736,12 @@ class Recorder:
         if self.recording():
             return
         self.rec_game = game
-        mon, crop = self._target(game)
+        mon, crop, hwnd, wsize = self._target(game)
         self.ensure_audio()
         self.rec_tmp = tempfile.mkdtemp(prefix="killcam_rec_")
         for name, tr in self.tracks.items():
             tr.start_file(os.path.join(self.rec_tmp, f"{name}.wav"))
-        self.rec = self._launch(mon, crop, os.path.join(self.rec_tmp, "video.mkv"))
+        self.rec = self._launch(mon, crop, os.path.join(self.rec_tmp, "video.mkv"), hwnd=hwnd, win_size=wsize)
         self.rec_started = time.perf_counter()
         if not self.rec.running():
             err = self.rec.error_text()
@@ -726,7 +785,8 @@ class Recorder:
                 "game": g.name if (g := (self.rec_game if self.recording() else
                                          self.replay_game if self.replay_active() else None)) else "",
                 "fps": cap.fps if cap else 0.0, "drops": cap.drops if cap else 0,
-                "encoder": (cap.encoder + (" · zero-copy" if cap.zero_copy else "")) if cap else "", "levels": self.levels(), "backend": self.backend,
+                "encoder": (cap.encoder + (" · zero-copy" if cap.zero_copy else "")
+                            + (" · game window" if cap.backend == "gfxcapture" else "")) if cap else "", "levels": self.levels(), "backend": self.backend,
                 "audio_errors": dict(self.audio_errors)}
 
     def shutdown(self):
