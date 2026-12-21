@@ -194,6 +194,7 @@ class Clip:
     speed: float = 1.0
     volume: float = 1.0             # 0..2
     mute: bool = False
+    voice_volume: float = 1.0       # Discord/voice chat track level (Killcam recordings with a Voice chat track)
     fade_in: float = 0.0
     fade_out: float = 0.0
     color: str = "None"
@@ -371,6 +372,8 @@ class Project:
     gif_fps: int = 15
     overlays: list[Overlay] = field(default_factory=list)
     captions: CaptionSettings = field(default_factory=CaptionSettings)
+    watermark: str = ""             # your gamertag, drawn on every frame
+    watermark_pos: str = "Bottom right"
     transcripts: dict = field(default_factory=dict)   # source path -> [[start, end, word], ...]
     version: int = 3
 
@@ -941,6 +944,21 @@ def build_export(project: Project, out_path: str) -> ExportPlan:
         # ---- audio
         if info.has_audio and not c.mute:
             pre_a = f"[{i}:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo"
+            vt = info.track("Voice chat")
+            if vt is not None and abs(c.voice_volume - 1.0) > 1e-3:
+                # rebuild the mix from the separate tracks with voice chat at its own level
+                parts = [(k, t) for k, t in enumerate(info.audio_tracks) if t and t != "Mix"]
+                ins = []
+                for k, t in parts:
+                    lvl = c.voice_volume if t == "Voice chat" else 1.0
+                    if lvl <= 1e-3:
+                        continue
+                    graph.append(f"[{i}:a:{k}]asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,"
+                                 f"volume={lvl:.3f}[vm{i}_{k}]")
+                    ins.append(f"[vm{i}_{k}]")
+                if ins:
+                    graph.append("".join(ins) + f"amix=inputs={len(ins)}:duration=first:normalize=0[vmix{i}]")
+                    pre_a = f"[vmix{i}]anull"
             if len(segs) == 1:
                 a = pre_a + ("," + _atempo_chain(segs[0][2]) if abs(segs[0][2] - 1) > 1e-3 else "")
             else:
@@ -1020,6 +1038,22 @@ def build_export(project: Project, out_path: str) -> ExportPlan:
         graph.append(f"[{vcur}][ovs{j}]overlay=x='{W * o.x:.1f}-w/2':y='{H * o.y:.1f}-h/2':"
                      f"enable='between(t,{o.start:.3f},{o.start + dur:.3f})':eof_action=pass[ovl{j}]")
         vcur = f"ovl{j}"
+
+    # ---- branding watermark
+    if project.watermark.strip():
+        wf = os.path.join(tmp, "watermark.txt")
+        with open(wf, "w", encoding="utf-8") as f:
+            f.write(project.watermark.strip())
+        sz = max(12, int(min(W, H) * 0.034))
+        m = int(min(W, H) * 0.035)
+        pos = {"Bottom right": (f"w-tw-{m}", f"h-th-{m}"), "Bottom left": (f"{m}", f"h-th-{m}"),
+               "Top right": (f"w-tw-{m}", f"{m}"), "Top left": (f"{m}", f"{m}")}.get(project.watermark_pos,
+                                                                                    (f"w-tw-{m}", f"h-th-{m}"))
+        font = font_file("Segoe UI Bold") or font_file("Arial")
+        graph.append(f"[{vcur}]drawtext=textfile='{_esc_path(wf)}'" + (f":fontfile='{_esc_path(font)}'" if font else "")
+                     + f":fontsize={sz}:fontcolor=white@0.8:borderw={max(1, sz // 14)}:bordercolor=black@0.6"
+                     f":x='{pos[0]}':y='{pos[1]}'[vwm]")
+        vcur = "vwm"
 
     # ---- captions
     if project.captions.enabled and project.transcripts:
@@ -1213,4 +1247,38 @@ def make_proxy(path: str, on_progress: Optional[Callable[[float], None]] = None,
             raise RuntimeError("Cancelled")
         raise RuntimeError(err[-400:])
     os.replace(tmp, out)
+    return out
+
+
+def make_card(title: str, subtitle: str, W: int, H: int, seconds: float = 2.0, accent: str = "#FF4655") -> str:
+    """Branded intro/outro card (cached): dark background, big title, accent bar, subtitle, soft fade."""
+    import hashlib
+    key = hashlib.sha1(repr((title, subtitle, W, H, seconds, accent, 2)).encode()).hexdigest()[:16]
+    out = os.path.join(CACHE_DIR, f"card_{key}.mp4")
+    if os.path.exists(out):
+        return out
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix="kccard_")
+    tf, sf = os.path.join(tmp, "t.txt"), os.path.join(tmp, "s.txt")
+    with open(tf, "w", encoding="utf-8") as f:
+        f.write(title)
+    with open(sf, "w", encoding="utf-8") as f:
+        f.write(subtitle)
+    font = font_file("Impact") or font_file("Arial")
+    ff = f":fontfile='{_esc_path(font)}'" if font else ""
+    big, small = int(min(W, H) * 0.11), int(min(W, H) * 0.04)
+    bar_w = int(W * 0.18)
+    a = _hex(accent)
+    vf = (f"drawbox=x=(iw-{bar_w})/2:y=ih/2+{big // 2 + 10}:w='{bar_w}*min(1,t/0.4)':h={max(4, H // 140)}:color={a}:t=fill,"
+          f"drawtext=textfile='{_esc_path(tf)}'{ff}:fontsize={big}:fontcolor=white:x=(w-tw)/2:y=h/2-th/2-{big // 4}"
+          f":alpha='min(1,t/0.3)',"
+          f"drawtext=textfile='{_esc_path(sf)}'{ff}:fontsize={small}:fontcolor=white@0.75:x=(w-tw)/2"
+          f":y=h/2+{big // 2 + 30}:alpha='min(1,max(0,(t-0.25)/0.3))',"
+          f"fade=t=in:st=0:d=0.25,fade=t=out:st={seconds - 0.3:.2f}:d=0.3,format=yuv420p")
+    r = _run([FFMPEG, "-y", "-v", "error", "-f", "lavfi", "-i", f"color=c=0x0B0C10:s={W}x{H}:r=60:d={seconds}",
+              "-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo", "-t", f"{seconds}", "-vf", vf,
+              "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-c:a", "aac", "-shortest", out])
+    shutil.rmtree(tmp, ignore_errors=True)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.decode(errors="ignore")[-300:])
     return out

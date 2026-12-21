@@ -169,6 +169,9 @@ class ExportDialog(QDialog):
             out = os.path.splitext(out)[0] + ext; self.path.setText(out)
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
         snap = copy.deepcopy(self.project)
+        win = self.parent()
+        if hasattr(win, "apply_branding"):
+            win.apply_branding(snap)
         each = self.each.isChecked()
         self.out_path = os.path.dirname(os.path.abspath(out)) if each else out
 
@@ -223,9 +226,13 @@ class ExportDialog(QDialog):
 class SettingsDialog(QDialog):
     def __init__(self, settings: dict, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Settings"); self.setMinimumWidth(560)
+        self.setWindowTitle("Settings"); self.setMinimumWidth(600); self.resize(640, 760)
         self.settings = settings
-        lay = QVBoxLayout(self); lay.setContentsMargins(22, 20, 22, 20); lay.setSpacing(12)
+        from PySide6.QtWidgets import QScrollArea
+        outer = QVBoxLayout(self); outer.setContentsMargins(0, 0, 0, 16)
+        sa = QScrollArea(); sa.setWidgetResizable(True); sa.setFrameShape(QScrollArea.NoFrame)
+        inner = QWidget(); sa.setWidget(inner); outer.addWidget(sa, 1)
+        lay = QVBoxLayout(inner); lay.setContentsMargins(22, 20, 22, 10); lay.setSpacing(12)
         h = QLabel("Settings"); h.setStyleSheet("font-size:16pt; font-weight:800;"); lay.addWidget(h)
         lay.addWidget(section("Claude AI assistant"))
         lay.addWidget(muted("Get a key at console.anthropic.com → API Keys. Usage is billed by Anthropic; "
@@ -282,11 +289,53 @@ class SettingsDialog(QDialog):
         self.hw.toggled.connect(self.renc.setEnabled)
         h.addRow("Recording encoder", self.renc)
         lay.addLayout(h)
+        # ---- general
+        lay.addWidget(section("General"))
+        gg = QFormLayout(); gg.setVerticalSpacing(8)
+        self.autostart = QCheckBox("Start Killcam with Windows (quietly, in the tray)")
+        self.autostart.setChecked(bool(settings.get("autostart", False)))
+        gg.addRow("", self.autostart)
+        self.totray = QCheckBox("Keep running in the tray when the window is closed")
+        self.totray.setChecked(settings.get("close_to_tray", True))
+        gg.addRow("", self.totray)
+        self.store = QComboBox()
+        for lab, gb in [("No limit", 0), ("50 GB", 50), ("100 GB", 100), ("200 GB", 200), ("500 GB", 500)]:
+            self.store.addItem(lab, gb)
+        self.store.setCurrentIndex(max(0, self.store.findData(settings.get("storage_gb", 0))))
+        self.store.setToolTip("When your recordings folder grows past this, the oldest full sessions are deleted. "
+                              "Highlight clips, favourites, replays and shared copies are always kept.")
+        gg.addRow("Recordings storage", self.store)
+        self.upd = QCheckBox("Install updates automatically"); self.upd.setChecked(settings.get("auto_update", True))
+        gg.addRow("", self.upd)
+        lay.addLayout(gg)
+        # ---- sharing
+        lay.addWidget(section("Sharing"))
+        lay.addWidget(muted("Post clips straight to your Discord server: Server Settings → Integrations → Webhooks → "
+                            "New Webhook → Copy Webhook URL, then paste it here."))
+        sg = QFormLayout()
+        self.hook = QLineEdit(settings.get("discord_webhook", "")); self.hook.setEchoMode(QLineEdit.Password)
+        self.hook.setPlaceholderText("https://discord.com/api/webhooks/…")
+        sg.addRow("Discord webhook", self.hook)
+        lay.addLayout(sg)
+        # ---- branding
+        lay.addWidget(section("Branding"))
+        bg = QFormLayout(); bg.setVerticalSpacing(8)
+        self.brand = QLineEdit(settings.get("brand_text", "")); self.brand.setPlaceholderText("Your gamertag, e.g. @Moises")
+        bg.addRow("Gamertag", self.brand)
+        self.bpos = QComboBox(); self.bpos.addItems(["Bottom right", "Bottom left", "Top right", "Top left"])
+        self.bpos.setCurrentText(settings.get("brand_pos", "Bottom right"))
+        bg.addRow("Watermark", self.bpos)
+        self.bintro = QCheckBox("Intro card with your gamertag"); self.bintro.setChecked(settings.get("brand_intro", True))
+        self.boutro = QCheckBox("Outro card (\"Follow …\")"); self.boutro.setChecked(settings.get("brand_outro", True))
+        self.bon = QCheckBox("Add branding to exports and quick shares"); self.bon.setChecked(settings.get("brand_on", False))
+        bg.addRow("", self.bintro); bg.addRow("", self.boutro); bg.addRow("", self.bon)
+        lay.addLayout(bg)
         lay.addWidget(muted(f"Models and caches live in {engine.app_data_dir()}"))
-        br = QHBoxLayout(); br.addStretch()
+        lay.addStretch()
+        br = QHBoxLayout(); br.setContentsMargins(22, 0, 22, 0); br.addStretch()
         c = QPushButton("Cancel"); c.clicked.connect(self.reject)
         ok = text_button("Save", "check", self._save, "accent")
-        br.addWidget(c); br.addWidget(ok); lay.addLayout(br)
+        br.addWidget(c); br.addWidget(ok); outer.addLayout(br)
         self._w = None
 
     def test(self):
@@ -306,6 +355,15 @@ class SettingsDialog(QDialog):
         self.settings["proxy_mode"] = self.proxy.currentData()
         self.settings["hw_accel"] = self.hw.isChecked()
         self.settings.setdefault("rec", {})["encoder"] = self.renc.currentData() if self.hw.isChecked() else "libx264"
+        self.settings["autostart"] = self.autostart.isChecked()
+        self.settings["close_to_tray"] = self.totray.isChecked()
+        self.settings["storage_gb"] = self.store.currentData()
+        self.settings["auto_update"] = self.upd.isChecked()
+        self.settings["discord_webhook"] = self.hook.text().strip()
+        self.settings["brand_text"] = self.brand.text().strip()
+        self.settings["brand_pos"] = self.bpos.currentText()
+        self.settings["brand_intro"] = self.bintro.isChecked(); self.settings["brand_outro"] = self.boutro.isChecked()
+        self.settings["brand_on"] = self.bon.isChecked() and bool(self.brand.text().strip())
         self.accept()
 
 

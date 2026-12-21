@@ -47,12 +47,16 @@ class RecConfig:
     game_audio: bool = True
     mic: bool = False
     mic_gain: float = 1.0
+    mic_denoise: bool = True              # noise suppression on the mic track
+    voice_chat: bool = True               # Discord (and other voice apps) on their own track
+    voice_apps: str = "discord.exe"       # comma-separated process names for the voice track
     replay_seconds: int = 60
     folder: str = ""
     container: str = "mp4"                # mp4 | mkv
     sync_offset: float = 0.0              # + delays audio (s)
     hotkey_record: str = "Alt+F9"
     hotkey_replay: str = "Alt+F10"
+    hotkey_bookmark: str = "Alt+F8"       # mark a moment while recording (always becomes a clip)
     auto_highlights: bool = True
     capture_mode: str = "game"            # game (follow the running game) | display
     auto_record: bool = False             # record full game sessions automatically
@@ -62,6 +66,7 @@ class RecConfig:
     max_clips: int = 12
     any_fullscreen: bool = True           # treat unknown fullscreen apps as games
     custom_games: dict = field(default_factory=dict)   # exe -> name
+    profiles: dict = field(default_factory=dict)       # game name -> {"fps", "resolution", "quality"}
     show_badge: bool = True               # on-screen REC indicator (never recorded)
     live_preview: bool = True             # live thumbnail of what's being captured
 
@@ -450,7 +455,7 @@ def _write_wav(path: str, data: np.ndarray, sr: int):
 
 
 def mux(video: str, audio: list[tuple[str, str, float, int]], out: str, duration: float, mic_gain: float = 1.0,
-        container: str = "mp4"):
+        container: str = "mp4", denoise: bool = False):
     """audio: [(title, wav path, offset of video t=0 inside the wav (s), sr)].
     Writes up to three tracks: Mix (all sources), then each source on its own."""
     cmd = [engine.FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-i", video]
@@ -463,6 +468,8 @@ def mux(video: str, audio: list[tuple[str, str, float, int]], out: str, duration
     for k, (title, _, off, _) in enumerate(audio):
         pad = f"adelay={int(round(-off * 1000))}:all=1," if off < -0.001 else ""
         gain = f"volume={mic_gain:.2f}," if title == "Mic" and abs(mic_gain - 1) > 1e-3 else ""
+        if title == "Mic" and denoise:          # noise suppression: rumble filter + spectral denoiser
+            gain = "highpass=f=80,afftdn=nr=18:nf=-40:tn=1," + gain
         chain = f"[{k + 1}:a]{pad}{gain}aresample=48000,apad,atrim=0:{duration:.3f},asetpts=PTS-STARTPTS"
         fc.append(chain + (f",asplit[c{k}][s{k}]" if n >= 2 else f"[s{k}]"))
     if n >= 2:
@@ -510,6 +517,8 @@ class Recorder:
         self.rec_game = None          # GameInfo of the current recording, if any
         self.gpu_ok = True            # zero-copy GPU capture still worth trying
         self.gpu_ok_gfx = True
+        self.bookmarks: list[float] = []
+        self.voice_pid = 0
         self.gfx_ok = True            # Windows Graphics Capture (game window only) still worth trying
         self.thumb_ok = True
         self.replay_game = None
@@ -520,8 +529,27 @@ class Recorder:
     def _audio_needed(self):
         return (self.replay and self.replay.running()) or (self.rec and self.rec.running())
 
+    def _voice_pid(self) -> int:
+        """Main process of the voice chat app (Discord by default), or 0."""
+        if self.backend == "test" or not self.cfg.voice_chat:
+            return 0
+        try:
+            from . import procaudio
+            if not procaudio.supported():
+                return 0
+            pids = procaudio.find_pids(self.cfg.voice_apps.split(","))
+            return pids[0] if pids else 0
+        except Exception:
+            return 0
+
     def ensure_audio(self):
-        want = [k for k, on in (("Game", self.cfg.game_audio), ("Mic", self.cfg.mic)) if on]
+        vpid = self._voice_pid() if not self.recording() else self.voice_pid
+        want = [k for k, on in (("Game", self.cfg.game_audio), ("Mic", self.cfg.mic),
+                                ("Voice chat", self.cfg.game_audio and bool(vpid))) if on]
+        # voice app started/stopped since last time: rebuild the game track so it excludes it
+        if vpid != self.voice_pid and not self.recording():
+            self._stop_track("Game"); self._stop_track("Voice chat")
+        self.voice_pid = vpid
         for k in list(self.tracks):
             if k not in want:
                 self._stop_track(k)
@@ -532,6 +560,18 @@ class Recorder:
             try:
                 if self.backend == "test":
                     src = _TestAudio(tr, "game" if k == "Game" else "mic"); src.start()
+                elif k == "Voice chat" or (k == "Game" and vpid):
+                    from . import procaudio
+                    src = procaudio.ProcessLoopback(tr, vpid, procaudio.INCLUDE if k == "Voice chat" else procaudio.EXCLUDE)
+                    src.start()
+                    if not src.wait_ready():
+                        err = src.error or "no audio"
+                        src.stop()
+                        if k == "Voice chat":
+                            raise RuntimeError(f"Voice chat capture unavailable: {err}")
+                        self.log(f"Per-app capture failed ({err}); recording all speaker audio instead")
+                        tr = AudioTrack(k, 48000, self.cfg.replay_seconds)
+                        src = _WasapiAudio(tr, "game")
                 else:
                     src = _WasapiAudio(tr, "game" if k == "Game" else "mic")
                 self.tracks[k], self.sources[k] = tr, src
@@ -580,8 +620,16 @@ class Recorder:
     def live_thumb(self) -> str:
         return os.path.join(tempfile.gettempdir(), f"killcam_live_{os.getpid()}.jpg")
 
+    def cfg_for(self, game) -> "RecConfig":
+        """Recording settings for this game: its profile overrides the defaults."""
+        prof = (self.cfg.profiles or {}).get(game.name) if game is not None else None
+        if not prof:
+            return self.cfg
+        import dataclasses
+        return dataclasses.replace(self.cfg, **{k: v for k, v in prof.items() if k in ("fps", "resolution", "quality")})
+
     def _launch(self, mon, crop, out: str, ring_dir: str = "", count: int = 0, hwnd: int = 0,
-                win_size=None) -> "VideoCapture":
+                win_size=None, game=None) -> "VideoCapture":
         """Start a capture. Order: game window capture (zero-copy, then CPU convert) -> screen capture
         (zero-copy, then CPU convert) -> GDI. Each failure is remembered for the session."""
         attempts = []
@@ -600,7 +648,7 @@ class Recorder:
                 if ring_dir:
                     for f in glob.glob(os.path.join(ring_dir, "*")):
                         os.remove(f)
-                cap = VideoCapture(self.cfg, backend, mon, None if backend == "gfxcapture" else crop, gpu=gpu,
+                cap = VideoCapture(self.cfg_for(game), backend, mon, None if backend == "gfxcapture" else crop, gpu=gpu,
                                    hwnd=hwnd, win_size=win_size if backend == "gfxcapture" else None,
                                    thumb=self.live_thumb() if with_thumb else "")
                 cap.start(out, ring_dir, count)
@@ -640,7 +688,7 @@ class Recorder:
         self.replay_dir = tempfile.mkdtemp(prefix="killcam_replay_")
         count = int(math.ceil(self.cfg.replay_seconds / SEG)) + 3
         mon, crop, hwnd, wsize = self._target(game)
-        self.replay = self._launch(mon, crop, "", self.replay_dir, count, hwnd, wsize)
+        self.replay = self._launch(mon, crop, "", self.replay_dir, count, hwnd, wsize, game)
         if not self.replay.running():
             err = self.replay.error_text()
             self.replay_off()
@@ -736,12 +784,13 @@ class Recorder:
         if self.recording():
             return
         self.rec_game = game
+        self.bookmarks = []
         mon, crop, hwnd, wsize = self._target(game)
         self.ensure_audio()
         self.rec_tmp = tempfile.mkdtemp(prefix="killcam_rec_")
         for name, tr in self.tracks.items():
             tr.start_file(os.path.join(self.rec_tmp, f"{name}.wav"))
-        self.rec = self._launch(mon, crop, os.path.join(self.rec_tmp, "video.mkv"), hwnd=hwnd, win_size=wsize)
+        self.rec = self._launch(mon, crop, os.path.join(self.rec_tmp, "video.mkv"), hwnd=hwnd, win_size=wsize, game=game)
         self.rec_started = time.perf_counter()
         if not self.rec.running():
             err = self.rec.error_text()
@@ -754,6 +803,14 @@ class Recorder:
 
     def elapsed(self) -> float:
         return time.perf_counter() - self.rec_started if self.recording() else 0.0
+
+    def add_bookmark(self) -> Optional[float]:
+        """Mark 'that was good' at the current point of the recording."""
+        if not self.recording():
+            return None
+        t = round(self.elapsed(), 2)
+        self.bookmarks.append(t)
+        return t
 
     def stop_recording(self) -> str:
         if not self.rec:
@@ -774,9 +831,13 @@ class Recorder:
                 audio.append((name, path, off, self.tracks[name].sr if name in self.tracks else 48000))
             g = self.rec_game.name if self.rec_game else ""
             out = os.path.join(self.cfg.out_folder(g), _fmt_name(f"{g} Session" if g else "Recording", self.cfg.container))
-            mux(vid, audio, out, dur, self.cfg.mic_gain, self.cfg.container)
+            mux(vid, audio, out, dur, self.cfg.mic_gain, self.cfg.container, self.cfg.mic_denoise)
+            if self.bookmarks:
+                from .moments import save_bookmarks
+                save_bookmarks(out, [b for b in self.bookmarks if b <= dur])
             return out
         finally:
+            self.bookmarks = []
             shutil.rmtree(self.rec_tmp, ignore_errors=True)
 
     def status(self) -> dict:

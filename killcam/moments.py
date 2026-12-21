@@ -25,19 +25,26 @@ from . import engine
 
 # ---------------------------------------------------------------- vocabulary
 WIN = ["VICTORY", "WINNER", "WINNERS", "CHAMPION", "CHAMPIONS", "YOU WIN", "MATCH WON", "WARZONE VICTORY",
-       "VICTORY ROYALE", "SQUAD WINS", "#1", "TOP 1", "WE WON", "ROUND WON", "MISSION COMPLETE"]
+       "VICTORY ROYALE", "SQUAD WINS", "#1", "TOP 1", "WE WON", "ROUND WON", "MISSION COMPLETE",
+       "MATCH VICTORY", "TEAM VICTORY", "EXTRACTED", "EXTRACTION SUCCESSFUL", "SUCCESSFUL EXTRACTION",
+       "EXTRACTION COMPLETE", "MISSION ACCOMPLISHED", "OBJECTIVE COMPLETE"]
 MULTI = {"DOUBLE": 2, "TRIPLE": 3, "QUAD": 4, "QUADRA": 4, "PENTA": 5, "FURY": 5, "FRENZY": 6, "SUPER": 6,
          "MEGA": 6, "ULTRA": 7, "KILLTACULAR": 4, "KILLTROCITY": 5, "RAMPAGE": 5, "ACE": 5, "MULTI": 3}
 STREAK = ["KILLSTREAK", "STREAK", "SQUAD WIPE", "TEAM WIPE", "WIPED", "UNSTOPPABLE", "MERCILESS", "RELENTLESS",
           "BRUTAL", "NUCLEAR", "UNTOUCHABLE", "SHUTDOWN", "CLUTCH", "COLLATERAL", "KILLJOY", "BLOODTHIRSTY",
-          "SAVIOR", "BUZZKILL", "REVENGE", "FIRST BLOOD", "ON FIRE", "DOMINATION", "GODLIKE", "LEGENDARY"]
+          "SAVIOR", "BUZZKILL", "REVENGE", "FIRST BLOOD", "ON FIRE", "DOMINATION", "GODLIKE", "LEGENDARY",
+          "SQUAD WIPED", "ENEMY SQUAD WIPED", "TEAM WIPED", "SQUAD ELIMINATED", "ENEMY TEAM ELIMINATED",
+          "RAMPAGE", "KILL CHAIN", "LAST STAND", "COMEBACK", "ONE MAN ARMY"]
+FINAL = ["FINAL KILLCAM", "FINAL KILL CAM", "PLAY OF THE GAME", "PLAY OF THE MATCH", "BEST PLAY", "POTG"]
 SHOT = ["HEADSHOT", "LONGSHOT", "LONG SHOT", "NO SCOPE", "NOSCOPE", "QUICKSCOPE", "POINT BLANK", "ONE SHOT"]
-KILL = ["ELIMINATED", "ELIMINATION", "KILLED", "KILL", "ELIM", "DOWNED", "KNOCKED", "FINISHED", "+100"]
+KILL = ["ELIMINATED", "ELIMINATION", "KILLED", "KILL", "ELIM", "DOWNED", "KNOCKED", "FINISHED", "+100",
+        "ENEMY DOWN", "KNOCKED DOWN", "KILL CONFIRMED", "ENEMY KILLED"]
 DEATH = ["YOU DIED", "KILLED BY", "ELIMINATED BY", "DOWNED BY", "KNOCKED BY", "YOU WERE", "SPECTATING",
          "DEFEAT", "GAME OVER", "MATCH LOST", "YOU LOST", "RESPAWN", "WASTED"]
 
 LABELS = {"win": "Victory", "streak": "Kill streak", "multi": "Multi-kill", "shot": "Headshot",
-          "kill": "Elimination", "gunfight": "Gunfight", "action": "Best play"}
+          "kill": "Elimination", "gunfight": "Gunfight", "action": "Best play", "final": "Final Killcam",
+          "bookmark": "Bookmark"}
 
 
 @dataclass
@@ -112,6 +119,8 @@ def classify(text: str) -> Optional[Event]:
     up = re.sub(r"\s+", " ", text.upper()).strip()
     if len(up) < 2 or is_menu_text(up):
         return None
+    if any(f in up for f in FINAL):
+        return Event(0, "final", up)
     if any(d in up for d in DEATH):
         return Event(0, "death", up)
     if any(w in up for w in WIN) and not any(n in up for n in ("DEFEAT", "LOST")):
@@ -136,6 +145,25 @@ def classify(text: str) -> Optional[Event]:
 # HUD regions as (x0, y0, x1, y1) fractions: centre medals, top banner, both kill feeds
 REGIONS = {"feed": (0.0, 0.0, 1.0, 0.3, 0.7),           # both kill feeds + top banners (x0, y0, x1, y1, scale)
            "center": (0.15, 0.12, 0.85, 0.75, 0.75)}     # medals, hit text, VICTORY banners
+
+# Extra HUD areas per game (matched against the detected game name). Call of Duty (Black Ops 6, MW, Warzone)
+# shows the kill feed bottom-left and medals/score pop-ups under the crosshair; Delta Force shows kill and
+# knock notifications in the lower centre and the extraction result centre-screen.
+GAME_REGIONS = {
+    "call of duty": {"cod_feed": (0.0, 0.55, 0.38, 0.95, 0.8), "cod_medals": (0.3, 0.55, 0.7, 0.85, 0.8)},
+    "warzone": {"cod_feed": (0.0, 0.55, 0.38, 0.95, 0.8), "cod_medals": (0.3, 0.55, 0.7, 0.85, 0.8)},
+    "black ops": {"cod_feed": (0.0, 0.55, 0.38, 0.95, 0.8), "cod_medals": (0.3, 0.55, 0.7, 0.85, 0.8)},
+    "delta force": {"df_notify": (0.25, 0.6, 0.75, 0.9, 0.8)},
+}
+
+
+def regions_for(game: str = "") -> dict:
+    r = dict(REGIONS)
+    g = (game or "").lower()
+    for key, extra in GAME_REGIONS.items():
+        if key in g:
+            r.update(extra)
+    return r
 
 
 _GPU_DECODE_OK = [engine.IS_WIN]
@@ -216,8 +244,9 @@ def _keyframe_interval(path: str) -> float:
 
 def scan_text(path: str, on_progress: Optional[Callable[[float], None]] = None,
               should_cancel: Callable[[], bool] = lambda: False,
-              windows: Optional[list[tuple[float, float]]] = None, sparse: float = 10.0) -> list[Event]:
+              windows: Optional[list[tuple[float, float]]] = None, sparse: float = 10.0, game: str = "") -> list[Event]:
     """OCR the HUD: every second inside `windows` (fights), every `sparse` s elsewhere."""
+    regions = regions_for(game)
     if not ocr_available():
         return []
     ocr = _engine()
@@ -238,7 +267,7 @@ def scan_text(path: str, on_progress: Optional[Callable[[float], None]] = None,
             continue
         if not active:
             last_sparse = t
-        for name, (x0, y0, x1, y1, sc) in REGIONS.items():
+        for name, (x0, y0, x1, y1, sc) in regions.items():
             crop = fr[int(y0 * H):int(y1 * H), int(x0 * W):int(x1 * W)]
             small = crop[::4, ::4].mean(axis=2)
             change = float(np.abs(small - prev[name]).mean()) if name in prev else 99.0
@@ -257,10 +286,10 @@ def scan_text(path: str, on_progress: Optional[Callable[[float], None]] = None,
             lines = [str(text) for box, text, conf in (res or []) if float(conf) >= 0.6]
             found = [classify(x) for x in lines]
             # medals are often split into words ("TRIPLE" + "KILL"): try neighbouring pairs too
-            if not any(e and e.kind in ("multi", "win", "streak", "shot", "death") for e in found):
+            if not any(e and e.kind in ("multi", "win", "streak", "shot", "death", "final") for e in found):
                 for a, b in zip(lines, lines[1:]):
                     e = classify(f"{a} {b}")
-                    if e and e.kind in ("multi", "win", "streak", "shot", "death"):
+                    if e and e.kind in ("multi", "win", "streak", "shot", "death", "final"):
                         found.append(e)
             for ev in found:
                 if not ev:
@@ -298,7 +327,7 @@ def scan_text_full(path: str, **kw) -> list[Event]:
 
 # ---------------------------------------------------------------- fusion
 def build_moments(events: list[Event], audio_peaks: list, duration: float,
-                  lead: float = 4.0, tail: float = 2.5) -> list[Moment]:
+                  lead: float = 4.0, tail: float = 2.5, bookmarks: Optional[list] = None) -> list[Moment]:
     """Group events into highlight moments."""
     deaths = [e.t for e in events if e.kind == "death"]
     good = [e for e in events if e.kind != "death"]
@@ -349,6 +378,17 @@ def build_moments(events: list[Event], audio_peaks: list, duration: float,
             start = max(min(fights) - 4, e.t - 20) if fights else e.t - 10
             moments.append(Moment(max(0.0, start), min(duration, e.t + 5), e.t, "win", "Victory", 1.0, 0, [e.text]))
 
+    # 2b) final killcam / play of the game: the replay that follows the banner
+    for e in good:
+        if e.kind == "final" and not any(m.kind == "final" and abs(m.peak - e.t) < 30 for m in moments):
+            moments.append(Moment(max(0.0, e.t - 1), min(duration, e.t + 11), e.t, "final", "Final Killcam", 0.7,
+                                  0, [e.text]))
+
+    # 2c) your bookmarks (Alt+F8): you said it was good — always a clip
+    for b in bookmarks or []:
+        moments.append(Moment(max(0.0, b - 15), min(duration, b + 3), b, "bookmark", "Bookmark", 0.97, 0,
+                              ["Bookmarked"]))
+
     # 3) audio-only gunfights not covered by any text moment
     for p in audio_peaks:
         if not any(m.start - 2 <= p <= m.end + 2 for m in moments):
@@ -363,6 +403,12 @@ def build_moments(events: list[Event], audio_peaks: list, duration: float,
         if merged and m.start <= merged[-1].end + 0.5 and not too_long:
             a = merged[-1]
             best = a if a.score >= m.score else m
+            # a bookmark on top of a detected play: keep the play's name ("Triple kill"), bookmark's priority
+            if best.kind == "bookmark":
+                other = m if best is a else a
+                if other.kind not in ("gunfight", "bookmark"):
+                    best = Moment(best.start, best.end, other.peak, other.kind, other.label, best.score, other.kills,
+                                  other.texts)
             merged[-1] = Moment(a.start, max(a.end, m.end), best.peak, best.kind, best.label,
                                 min(1.0, max(a.score, m.score) + 0.05), max(a.kills, m.kills), a.texts + m.texts)
         else:
@@ -377,9 +423,11 @@ def build_moments(events: list[Event], audio_peaks: list, duration: float,
 
 def analyze(path: str, use_text: bool = True, sensitivity: float = 1.0,
             on_progress: Optional[Callable[[float, str], None]] = None,
-            should_cancel: Callable[[], bool] = lambda: False) -> list[Moment]:
+            should_cancel: Callable[[], bool] = lambda: False, game: str = "",
+            bookmarks: Optional[list] = None) -> list[Moment]:
     """Full pipeline with an on-disk cache. Returns moments sorted best-first."""
-    cache = os.path.join(engine.CACHE_DIR, f"mom_{engine._cache_key(path, use_text, sensitivity)}.json")
+    bookmarks = sorted(round(float(b), 2) for b in (bookmarks or load_bookmarks(path)))
+    cache = os.path.join(engine.CACHE_DIR, f"mom_{engine._cache_key(path, use_text, sensitivity, game, tuple(bookmarks))}.json")
     if os.path.exists(cache):
         with open(cache, encoding="utf-8") as f:
             return [Moment(**m) for m in json.load(f)]
@@ -397,9 +445,10 @@ def analyze(path: str, use_text: bool = True, sensitivity: float = 1.0,
     events: list[Event] = []
     if use_text and ocr_available():
         prog(0.1, "Reading kill feed and medals…")
+        windows = (windows or []) + [(b - 16, b + 4) for b in bookmarks] if windows is not None else None
         events = scan_text(path, on_progress=lambda f: prog(0.1 + 0.85 * f, "Reading kill feed and medals…"),
-                           should_cancel=should_cancel, windows=windows)
-    moments = build_moments(events, peaks, info.duration)
+                           should_cancel=should_cancel, windows=windows, game=game)
+    moments = build_moments(events, peaks, info.duration, bookmarks=bookmarks)
     # audio scores lift text moments that also have heavy gunfire
     for m in moments:
         near = [h.score for h in hs if m.start <= h.time <= m.end]
@@ -451,6 +500,24 @@ def save_session(video: str, game: str, moments: list[Moment], clips: list[str])
         json.dump(data, f, indent=1)
 
 
+def bookmarks_path(video: str) -> str:
+    return os.path.splitext(video)[0] + ".bookmarks.json"
+
+
+def save_bookmarks(video: str, times: list) -> None:
+    if times:
+        with open(bookmarks_path(video), "w", encoding="utf-8") as f:
+            json.dump(sorted(float(t) for t in times), f)
+
+
+def load_bookmarks(video: str) -> list:
+    try:
+        with open(bookmarks_path(video), encoding="utf-8") as f:
+            return [float(x) for x in json.load(f)]
+    except Exception:
+        return []
+
+
 def load_session(video: str) -> Optional[dict]:
     try:
         with open(sidecar_path(video), encoding="utf-8") as f:
@@ -464,7 +531,7 @@ def clip_session(video: str, game: str = "", max_clips: int = 12, min_score: flo
                  should_cancel: Callable[[], bool] = lambda: False) -> tuple[list[Moment], list[str]]:
     """Analyse a recording and save its best moments as separate clips next to it."""
     prog = on_progress or (lambda f, m: None)
-    moments = analyze(video, on_progress=lambda f, m: prog(0.8 * f, m), should_cancel=should_cancel)
+    moments = analyze(video, on_progress=lambda f, m: prog(0.8 * f, m), should_cancel=should_cancel, game=game)
     # On-screen plays (multi-kills, streaks, wins, headshots, kills) always qualify. Audio-only "gunfights"
     # are a weaker signal (menu music, explosions near you), so only strong ones are clipped.
     plays = [m for m in moments if m.kind != "gunfight" and m.score >= min_score]

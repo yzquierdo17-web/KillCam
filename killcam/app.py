@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import time
 import os
 import subprocess
@@ -109,6 +110,8 @@ class MainWindow(QMainWindow, ToastHost):
         self._game_timer = QTimer(self, interval=3000); self._game_timer.timeout.connect(self._watch_games); self._game_timer.start()
         self.apply_rec_config(start=False)
         QTimer.singleShot(4000, self._check_updates)
+        QTimer.singleShot(1500, self.apply_autostart)
+        QTimer.singleShot(20000, self.enforce_storage)
         self.refresh_all()
 
     # ======================================================== layout
@@ -267,7 +270,7 @@ class MainWindow(QMainWindow, ToastHost):
         add(m, "Save", "Ctrl+S", lambda: self.save_project(), "save"); add(m, "Save as…", "Ctrl+Shift+S", lambda: self.save_project(True))
         m.addSeparator()
         add(m, "Import videos…", "Ctrl+I", self.import_videos, "import"); add(m, "Export…", "Ctrl+E", self.export, "export")
-        m.addSeparator(); add(m, "Settings…", "Ctrl+,", self.open_settings, "settings"); add(m, "Quit", "Ctrl+Q", self.close)
+        m.addSeparator(); add(m, "Settings…", "Ctrl+,", self.open_settings, "settings"); add(m, "Quit", "Ctrl+Q", self.quit_app)
         e = self.menuBar().addMenu("&Edit")
         add(e, "Undo", "Ctrl+Z", self.undo, "undo"); add(e, "Redo", "Ctrl+Shift+Z", self.redo, "redo"); add(e, "Redo ", "Ctrl+Y", self.redo)
         e.addSeparator()
@@ -442,7 +445,7 @@ class MainWindow(QMainWindow, ToastHost):
         self.tray_rec = m.addAction(icons.icon("record"), "Start recording", self.toggle_recording)
         self.tray_replay = m.addAction(icons.icon("replay"), "Instant Replay: off", lambda: self.set_replay(not self._replay_on()))
         m.addAction(icons.icon("download"), "Save replay", self.save_replay)
-        m.addSeparator(); m.addAction("Quit", self.close)
+        m.addSeparator(); m.addAction("Quit Killcam", self.quit_app)
         self.tray.setContextMenu(m); self.tray.setToolTip("Killcam")
         self.tray.activated.connect(lambda r: r == QSystemTrayIcon.Trigger and (self.showNormal(), self.activateWindow()))
         if QSystemTrayIcon.isSystemTrayAvailable():
@@ -456,7 +459,8 @@ class MainWindow(QMainWindow, ToastHost):
 
     def apply_rec_config(self, start=True):
         cfg = self.panels["record"].cfg
-        self.hotkeys.set_bindings({"record": cfg.hotkey_record, "replay": cfg.hotkey_replay})
+        self.hotkeys.set_bindings({"record": cfg.hotkey_record, "replay": cfg.hotkey_replay,
+                                   "bookmark": cfg.hotkey_bookmark})
         if self.recorder:
             self.recorder.cfg = cfg
         if start and self._replay_on() and not self._rec_busy:      # restart replay with new settings
@@ -473,6 +477,18 @@ class MainWindow(QMainWindow, ToastHost):
                 self.save_replay()
             else:
                 self.toast("Instant Replay is off — turn it on in Record", "warn")
+        elif action == "bookmark":
+            t = self.recorder.add_bookmark() if self.recorder else None
+            if t is not None:
+                self._beep()
+                if self.panels["record"].cfg.show_badge:
+                    area = self.recorder.capture_area()
+                    self.badge.flash("★ Bookmarked", area[0] if area else None, 1400)
+                self.toast(f"★ Bookmarked at {int(t // 60)}:{int(t % 60):02d} — it'll be a clip", "ok", 2500)
+            elif self._replay_on():
+                self.save_replay()
+            else:
+                self.toast("Start recording (or turn on Instant Replay) to bookmark moments", "warn")
 
     def _run_rec(self, fn, done=None, busy_text=""):
         if self._rec_busy:
@@ -533,8 +549,11 @@ class MainWindow(QMainWindow, ToastHost):
         self.panels["record"].refresh_recent()
         cfg = self.panels["record"].cfg
         self.gallery.reload()
-        is_session = not name.startswith("Replay") and engine.probe(path).duration > 30
-        if is_session and cfg.auto_clip:
+        QTimer.singleShot(2000, self.enforce_storage)
+        from . import moments as M
+        bookmarked = os.path.exists(M.bookmarks_path(path))
+        is_session = not name.startswith("Replay") and (engine.probe(path).duration > 30 or bookmarked)
+        if is_session and (cfg.auto_clip or bookmarked):
             game = self.recorder.rec_game.name if self.recorder and self.recorder.rec_game else ""
             self.process_session(path, game, delete_after=not cfg.keep_session)
         elif is_session and cfg.auto_highlights:
@@ -630,6 +649,92 @@ class MainWindow(QMainWindow, ToastHost):
         if self.recorder:
             self.recorder.gpu_ok = hw
 
+    # ======================================================== sharing & branding
+    def apply_branding(self, p):
+        """Gamertag watermark + intro/outro cards on exports (Settings → Branding)."""
+        st = self.settings
+        tag = (st.get("brand_text") or "").strip()
+        if not st.get("brand_on") or not tag:
+            return p
+        p.watermark, p.watermark_pos = tag, st.get("brand_pos", "Bottom right")
+        if p.clips and (st.get("brand_intro") or st.get("brand_outro")):
+            W, H = engine.preset_size(p)
+            if not W:
+                i0 = engine.probe(p.clips[0].path); W, H = i0.width, i0.height
+            if st.get("brand_intro"):
+                f = engine.make_card(tag, st.get("brand_intro_sub", "") or "", W, H, 1.8)
+                p.clips.insert(0, Clip(f, 0, 1.8))
+            if st.get("brand_outro"):
+                f = engine.make_card(st.get("brand_outro_text", "") or f"Follow {tag}", "Thanks for watching", W, H, 2.2)
+                p.clips.append(Clip(f, 0, 2.2))
+        return p
+
+    def make_montage(self, paths: list[str], title: str):
+        """Auto-edit a set of clips into one montage (Hype style, beat-synced when music is set) and open it."""
+        from . import autoedit
+        total = sum(engine.media_duration(p) for p in paths)
+        target = max(15.0, min(90.0, total * 0.8))
+        preset = self.project.preset
+        music = self.project.music_path if self.project.music_path and os.path.exists(self.project.music_path) else ""
+        self.gallery.set_progress(0.01, f"Building {title}…")
+
+        def job(w):
+            return autoedit.auto_edit(paths, target=target, preset=preset, style="Hype", music_path=music,
+                                      on_progress=lambda f, m: w.progress.emit(f, m))
+        wk = Worker(job)
+        wk.progress.connect(lambda f, m: self.gallery.set_progress(f, f"{title}: {m}"))
+
+        def done(newp):
+            self.gallery.set_progress(None)
+            for k in ("encoder", "quality", "loudness", "container", "vcodec", "use_gpu", "target_mb"):
+                setattr(newp, k, getattr(self.project, k))
+            self.set_mode("editor")
+            self.replace_project(newp, title)
+            self.toast(f"{title} is on the timeline — press Export when you're happy", "ok", 6000)
+        wk.done.connect(done)
+        wk.failed.connect(lambda e: (self.gallery.set_progress(None), self.toast(f"Montage failed: {e[:200]}", "error", 7000)))
+        self.workers.append(wk); wk.start()
+
+    def copy_file(self, path):
+        """Put the video file itself on the clipboard — Ctrl+V in Discord, Explorer, WhatsApp… attaches it."""
+        from PySide6.QtCore import QMimeData, QUrl
+        md = QMimeData(); md.setUrls([QUrl.fromLocalFile(path)])
+        QApplication.clipboard().setMimeData(md)
+        mb = os.path.getsize(path) / 1e6
+        hint = "" if mb <= 10 else f" — {mb:.0f} MB is over Discord's free 10 MB limit; use Discord · under 10 MB"
+        self.toast(f"Copied {os.path.basename(path)} — paste it into Discord with Ctrl+V{hint}", "ok", 5000)
+
+    def post_discord(self, path):
+        """Upload a clip to the user's own Discord channel webhook (Settings → Sharing)."""
+        url = self.settings.get("discord_webhook", "").strip()
+        if not url:
+            self.toast("Add your Discord webhook in Settings → Sharing first", "warn"); return
+        mb = os.path.getsize(path) / 1e6
+        if mb > 25:
+            self.toast(f"{mb:.0f} MB is too big for a Discord webhook (25 MB) — use Discord · under 10 MB first", "warn",
+                       6000); return
+        name = os.path.basename(path)
+
+        def job(w):
+            import urllib.request, uuid, json as _j
+            b = uuid.uuid4().hex
+            with open(path, "rb") as f:
+                data = f.read()
+            msg = _j.dumps({"content": f"🎮 {os.path.splitext(name)[0]} — clipped with Killcam"})
+            body = (f"--{b}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\n"
+                    f"Content-Type: application/json\r\n\r\n{msg}\r\n"
+                    f"--{b}\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"{name}\"\r\n"
+                    f"Content-Type: video/mp4\r\n\r\n").encode() + data + f"\r\n--{b}--\r\n".encode()
+            req = urllib.request.Request(url, data=body, method="POST", headers={
+                "Content-Type": f"multipart/form-data; boundary={b}", "User-Agent": "Killcam"})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return r.status
+        wk = Worker(job)
+        wk.done.connect(lambda _: self.toast(f"Posted {name} to Discord", "ok", 4000))
+        wk.failed.connect(lambda e: self.toast(f"Discord upload failed: {e[:200]}", "error", 7000))
+        self.workers.append(wk); wk.start()
+        self.toast(f"Uploading {name} to Discord…", "info", 2500)
+
     def auto_record_enabled(self):
         """Auto-record was just switched on: if a game is already running, record this session now."""
         g, rec = self.game, self._get_recorder()
@@ -682,6 +787,10 @@ class MainWindow(QMainWindow, ToastHost):
         else:
             p.clips = [Clip(path, 0, info.duration)]
             p.transition = "None"
+        if not self.settings.get("share_voice", True):
+            for c in p.clips:
+                c.voice_volume = 0.0                     # leave friends' voice chat out of shared clips
+        self.apply_branding(p)
         tag = {"x720": "Discord", "vert_blur": "Shorts"}.get(preset, "YouTube")
         out = os.path.splitext(path)[0] + f" ({tag}{' ' + str(target_mb) + 'MB' if target_mb else ''}).mp4"
         self.toast(f"Exporting for {label}…", "info", 2500)
@@ -698,31 +807,148 @@ class MainWindow(QMainWindow, ToastHost):
         self.workers.append(wk); wk.start()
 
     # ======================================================== updates
+    UPDATE_FEEDS = ("yzquierdo17-web/KillCam-releases", "yzquierdo17-web/KillCam")
+
     def _check_updates(self):
+        """Look for a newer Killcam; with auto-update on, download it in the background."""
         if "dev" in VERSION:
             return
+
         def job(w):
             import urllib.request
-            req = urllib.request.Request("https://api.github.com/repos/yzquierdo17-web/KillCam/releases?per_page=1",
-                                         headers={"User-Agent": "Killcam"})
-            with urllib.request.urlopen(req, timeout=8) as r:
-                rel = json.loads(r.read())[0]
-            return rel.get("name", ""), rel.get("html_url", "")
+            for repo in self.UPDATE_FEEDS:
+                try:
+                    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases?per_page=1",
+                                                 headers={"User-Agent": "Killcam"})
+                    with urllib.request.urlopen(req, timeout=8) as r:
+                        rel = json.loads(r.read())[0]
+                    asset = next((a for a in rel.get("assets", []) if a["name"].startswith("KillcamSetup")), None)
+                    return rel.get("name", ""), rel.get("html_url", ""), asset
+                except Exception:
+                    continue
+            return "", "", None
         w = Worker(job)
         w.done.connect(self._update_result); self.workers.append(w); w.start()
+        QTimer.singleShot(6 * 3600 * 1000, self._check_updates)        # and again every few hours
+
+    @staticmethod
+    def _ver(t):
+        m = re.search(r"(\d+)\.(\d+)\.(\d+)", t or "")
+        return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
 
     def _update_result(self, r):
-        name, url = r
-        def ver(t):
-            import re
-            m = re.search(r"(\d+)\.(\d+)\.(\d+)", t)
-            return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
-        if ver(name) > ver(VERSION):
-            self._update_url = url
-            self.update_btn.setText(f"Update: {name.replace('Killcam ', 'v')}"); self.update_btn.show()
+        name, url, asset = r
+        if self._ver(name) <= self._ver(VERSION):
+            return
+        self._update_url = url
+        label = name.replace("Killcam ", "v")
+        if asset and self.settings.get("auto_update", True) and engine.IS_WIN:
+            self.update_btn.setText(f"Downloading {label}…"); self.update_btn.show()
+            self._download_update(asset, label)
+        else:
+            self.update_btn.setText(f"Update: {label}"); self.update_btn.show()
+
+    def _download_update(self, asset, label):
+        import tempfile
+        dst = os.path.join(tempfile.gettempdir(), asset["name"])
+
+        def job(w):
+            import urllib.request
+            if os.path.exists(dst) and os.path.getsize(dst) == asset.get("size"):
+                return dst
+            req = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": "Killcam"})
+            with urllib.request.urlopen(req, timeout=60) as r, open(dst + ".part", "wb") as f:
+                total, got = int(r.headers.get("Content-Length") or asset.get("size") or 1), 0
+                while True:
+                    b = r.read(1 << 20)
+                    if not b:
+                        break
+                    f.write(b); got += len(b)
+                    w.progress.emit(got / total, "")
+            os.replace(dst + ".part", dst)
+            return dst
+        wk = Worker(job)
+        wk.progress.connect(lambda f, _m: self.update_btn.setText(f"Downloading {label}… {int(f * 100)}%"))
+
+        def ready(path):
+            self._update_file = path
+            self.update_btn.setText(f"Restart to update to {label}")
+            self.toast(f"Killcam {label} is ready — click “Restart to update” (top right) when you're done", "ok", 7000)
+        wk.done.connect(ready)
+        wk.failed.connect(lambda e: self.update_btn.setText(f"Update: {label}"))
+        self.workers.append(wk); wk.start()
 
     def _open_update(self):
+        f = getattr(self, "_update_file", "")
+        if f and os.path.exists(f):
+            if self.recorder and self.recorder.recording():
+                self.toast("Stop recording first, then restart to update", "warn"); return
+            if not self._confirm_discard():
+                return
+            self._discard_ok = True
+            import subprocess
+            subprocess.Popen([f, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"],
+                             creationflags=0x00000008)          # DETACHED_PROCESS: outlives Killcam
+            self._quitting = True
+            self.close()
+            QApplication.quit()
+            return
         QDesktopServices.openUrl(QUrl(getattr(self, "_update_url", "https://github.com/yzquierdo17-web/KillCam/releases")))
+
+    # ======================================================== startup & storage
+    def apply_autostart(self):
+        """Start with Windows (HKCU Run key) — quietly in the tray."""
+        if not engine.IS_WIN or not getattr(sys, "frozen", False):
+            return
+        try:
+            import winreg
+            k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0,
+                               winreg.KEY_SET_VALUE)
+            if self.settings.get("autostart"):
+                winreg.SetValueEx(k, "Killcam", 0, winreg.REG_SZ, f'"{sys.executable}" --tray')
+            else:
+                try:
+                    winreg.DeleteValue(k, "Killcam")
+                except FileNotFoundError:
+                    pass
+            winreg.CloseKey(k)
+        except Exception as e:
+            self.toast(f"Couldn't change Start with Windows: {e}", "warn")
+
+    def enforce_storage(self):
+        """Keep the recordings folder under the storage limit by deleting the oldest full sessions.
+        Highlight clips, favourites, replays and shared copies are never deleted."""
+        gb = int(self.settings.get("storage_gb", 0) or 0)
+        if gb <= 0:
+            return
+        from .gallery import scan
+        root = self.panels["record"].cfg.out_folder()
+        entries = scan(root)
+        total = 0
+        for dp, _, files in os.walk(root):
+            for f in files:
+                try:
+                    total += os.path.getsize(os.path.join(dp, f))
+                except OSError:
+                    pass
+        limit = gb * 1e9
+        if total <= limit:
+            return
+        favs = self.gallery.favorites()
+        used = {c.path for c in self.project.clips}
+        removed = []
+        for e in sorted((e for e in entries if e.kind == "session"), key=lambda e: e.mtime):
+            if total <= limit:
+                break
+            if e.path in favs or e.path in used or time.time() - e.mtime < 600:
+                continue
+            try:
+                sz = os.path.getsize(e.path); os.remove(e.path); total -= sz; removed.append(os.path.basename(e.path))
+            except OSError:
+                pass
+        if removed:
+            self.toast(f"Storage limit: removed {len(removed)} old full session(s) — highlight clips were kept", "info", 6000)
+            self.gallery.reload()
 
     # ======================================================== clip context menu
     def _clip_menu(self, i, gpos):
@@ -939,6 +1165,8 @@ class MainWindow(QMainWindow, ToastHost):
         d = SettingsDialog(self.settings, self)
         if d.exec():
             self.apply_hw_accel()
+            self.apply_autostart()
+            self.enforce_storage()
             rp = self.panels["record"]
             rp.cfg.encoder = self.settings.get("rec", {}).get("encoder", "auto")
             from .panels import asdict_safe
@@ -1049,7 +1277,19 @@ class MainWindow(QMainWindow, ToastHost):
         except OSError:
             pass
 
+    def quit_app(self):
+        self._quitting = True
+        if self.close():
+            QApplication.quit()
+
     def closeEvent(self, e):
+        if not getattr(self, "_quitting", False) and self.settings.get("close_to_tray", True) and self.tray.isVisible():
+            self.hide()                                   # like Moments: keep recording/replay running in the tray
+            if not self.settings.get("_tray_tip_shown"):
+                self.tray.showMessage(APP, "Killcam is still running in the tray — right-click the icon to quit.",
+                                      QSystemTrayIcon.Information, 4000)
+                self.settings["_tray_tip_shown"] = True; self._save_settings()
+            e.ignore(); return
         if self.recorder and self.recorder.recording():
             if QMessageBox.question(self, APP, "A recording is in progress. Stop and save it, then quit?") != QMessageBox.Yes:
                 e.ignore(); return
@@ -1058,10 +1298,12 @@ class MainWindow(QMainWindow, ToastHost):
                 self.toast(f"Saved {os.path.basename(path)}", "ok")
             except Exception as ex:
                 QMessageBox.warning(self, APP, f"Couldn't save the recording: {ex}")
-        if not self._confirm_discard():
+        if not getattr(self, "_discard_ok", False) and not self._confirm_discard():
+            self._quitting = False
             e.ignore(); return
         if self.recorder:
             self.recorder.shutdown()
+        self.badge.close()
         self.hotkeys.stop()
         self.tray.hide()
         self._save_settings()
@@ -1070,6 +1312,7 @@ class MainWindow(QMainWindow, ToastHost):
         except OSError:
             pass
         e.accept()
+        QTimer.singleShot(0, QApplication.quit)
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():
@@ -1159,6 +1402,17 @@ def selftest_record() -> int:
     rec = Recorder(cfg, log=logs.append)
     lines = [f"backend={rec.backend}"]
     ok = True
+    if engine.IS_WIN:                       # per-app audio (Discord track): COM path must at least not crash
+        try:
+            from . import procaudio
+            from .recorder import AudioTrack
+            tr = AudioTrack("Voice chat", 48000, 5)
+            pl = procaudio.ProcessLoopback(tr, os.getpid(), procaudio.EXCLUDE); pl.start()
+            ready = pl.wait_ready(); _t.sleep(1.0); pl.stop()
+            lines.append(f"process loopback: supported={procaudio.supported()} ready={ready} "
+                         f"frames={tr.total} err={pl.error[:120]}")
+        except Exception as ex:
+            lines.append(f"process loopback crashed: {ex}")
     try:
         rec.start_recording(); _t.sleep(5); p1 = rec.stop_recording()
         i1 = engine.probe(p1)
@@ -1263,6 +1517,7 @@ def main():
         os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
     app = QApplication(sys.argv)
     app.setApplicationName(APP)
+    app.setQuitOnLastWindowClosed(False)          # closing the window can keep Killcam in the tray
     app.setWindowIcon(QIcon(resource("killcam.ico")))
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
@@ -1270,7 +1525,12 @@ def main():
         QMessageBox.critical(None, APP, "FFmpeg wasn't found.\n\nReinstall Killcam, or install FFmpeg and add it to PATH.")
         return 1
     w = MainWindow()
-    w.show()
+    tray_start = "--tray" in sys.argv
+    if not tray_start:
+        w.show()
+    else:
+        w.tray.showMessage(APP, "Killcam is running — Alt+F9 to record, Alt+F10 to save a replay",
+                           QSystemTrayIcon.Information, 3000)
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     if args:
         for a in args:
@@ -1278,6 +1538,8 @@ def main():
                 w.open_project(a)
             elif os.path.isfile(a):
                 w.add_media(a)
+    elif tray_start:
+        pass
     elif not w.offer_recovery():
         d = StartDialog(w.settings.get("recent", []), w)
         if d.exec():

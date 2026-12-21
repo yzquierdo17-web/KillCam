@@ -799,8 +799,8 @@ class RecordPanel(Panel):
         rr.addWidget(self.replay_chk); rr.addStretch(); rr.addWidget(self.save_btn); cl.addLayout(rr)
         self.keys_lbl = muted(""); self.keys_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred); cl.addWidget(self.keys_lbl)
         m = QFormLayout(); m.setVerticalSpacing(6)
-        self.game_lvl, self.mic_lvl = LevelBar(), LevelBar()
-        m.addRow("Game", self.game_lvl); m.addRow("Mic", self.mic_lvl)
+        self.game_lvl, self.mic_lvl, self.voice_lvl = LevelBar(), LevelBar(), LevelBar()
+        m.addRow("Game", self.game_lvl); m.addRow("Voice", self.voice_lvl); m.addRow("Mic", self.mic_lvl)
         cl.addLayout(m)
         self.health = muted("", False); cl.addWidget(self.health)
         self.lay.addWidget(card)
@@ -825,6 +825,21 @@ class RecordPanel(Panel):
             gl.addWidget(w)
         ar = QHBoxLayout(); ar.addWidget(muted("Max clips per session", False)); self.maxc = QSpinBox(); self.maxc.setRange(1, 50)
         ar.addWidget(self.maxc); ar.addStretch(); gl.addLayout(ar)
+        # per-game profile
+        self.prof_box = QWidget(); pl = QVBoxLayout(self.prof_box); pl.setContentsMargins(0, 6, 0, 0); pl.setSpacing(6)
+        self.prof_on = QCheckBox("Custom settings for this game")
+        pl.addWidget(self.prof_on)
+        pr = QHBoxLayout(); pr.setSpacing(6)
+        self.p_fps = QComboBox(); [self.p_fps.addItem(f"{v} fps", v) for v in (30, 60, 120, 144)]
+        self.p_res = QComboBox(); [self.p_res.addItem(lab, v) for lab, v in (("Native", "Native"), ("1440p", "1440p"),
+                                                                            ("1080p", "1080p"), ("720p", "720p"))]
+        self.p_q = QComboBox(); [self.p_q.addItem(lab, v) for lab, v in (("High", 18), ("Balanced", 21), ("Small", 25))]
+        for w in (self.p_fps, self.p_res, self.p_q):
+            w.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed); pr.addWidget(w)
+            w.currentIndexChanged.connect(self._save_profile)
+        pl.addLayout(pr)
+        self.prof_on.toggled.connect(self._save_profile)
+        gl.addWidget(self.prof_box); self.prof_box.hide()
         gl.addWidget(text_button("Add a game…", "plus", self._add_game))
         self.lay.addWidget(gc)
 
@@ -856,15 +871,24 @@ class RecordPanel(Panel):
         self.micg = SliderRow(0, 2, 0.05, 1.0, "{:.0%}")
         self.sync = QDoubleSpinBox(); self.sync.setRange(-1, 1); self.sync.setSingleStep(0.02); self.sync.setSuffix(" s")
         self.sync.setToolTip("Shift audio if it's early/late in your recordings (+ = later)")
-        g.addRow("", self.game); g.addRow("", self.mic); g.addRow("Mic volume", self.micg); g.addRow("A/V sync", self.sync)
+        self.voice = QCheckBox("Discord voice on its own track")
+        self.voice.setToolTip("Your friends' voices are recorded separately from the game, so you can mute or "
+                              "lower them in edits and shares (Windows 10 2004+ / 11)")
+        self.denoise = QCheckBox("Mic noise suppression")
+        self.denoise.setToolTip("Removes fan hum, keyboard clicks and background hiss from your mic track")
+        g.addRow("", self.game); g.addRow("", self.voice); g.addRow("", self.mic); g.addRow("", self.denoise)
+        g.addRow("Mic volume", self.micg); g.addRow("A/V sync", self.sync)
         self.lay.addLayout(g)
         self.lay.addWidget(section("Instant Replay & hotkeys"))
         h = QFormLayout(); h.setVerticalSpacing(8); h.setRowWrapPolicy(QFormLayout.WrapLongRows)
         self.rlen = Chips([("15s", 15), ("30s", 30), ("1m", 60), ("2m", 120), ("5m", 300)], self.cfg.replay_seconds)
-        self.hk_rec = QLineEdit(); self.hk_rep = QLineEdit()
-        for w in (self.hk_rec, self.hk_rep):
+        self.hk_rec = QLineEdit(); self.hk_rep = QLineEdit(); self.hk_bm = QLineEdit()
+        for w in (self.hk_rec, self.hk_rep, self.hk_bm):
             w.setPlaceholderText("e.g. Alt+F9 or Ctrl+Shift+R")
         h.addRow("Replay length", self.rlen); h.addRow("Record hotkey", self.hk_rec); h.addRow("Save replay hotkey", self.hk_rep)
+        h.addRow("Bookmark hotkey", self.hk_bm)
+        self.hk_bm.setToolTip("Press while recording when something good happens — it always becomes a clip. "
+                              "Without a recording running, it saves an Instant Replay instead.")
         self.lay.addLayout(h)
         self.lay.addWidget(section("Saving"))
         k = QFormLayout(); k.setVerticalSpacing(8)
@@ -890,11 +914,12 @@ class RecordPanel(Panel):
             w.toggled.connect(self._apply)
         self.maxc.valueChanged.connect(self._apply)
         self.res.currentIndexChanged.connect(self._apply)
-        for w in (self.cursor, self.game, self.mic, self.autohl):
+        for w in (self.cursor, self.game, self.mic, self.autohl, self.voice, self.denoise):
             w.toggled.connect(self._apply)
         self.display.currentIndexChanged.connect(self._apply); self.enc.currentIndexChanged.connect(self._apply)
         self.micg.valueChanged.connect(self._apply); self.sync.valueChanged.connect(self._apply)
         self.hk_rec.editingFinished.connect(self._apply); self.hk_rep.editingFinished.connect(self._apply)
+        self.hk_bm.editingFinished.connect(self._apply)
         self._load_cfg()
         w = Worker(lambda wk: [e for e in engine.detect_encoders() if e.startswith("h264")])
         w.done.connect(self._encs); win.workers.append(w); w.start()
@@ -913,15 +938,16 @@ class RecordPanel(Panel):
         self.display.setCurrentIndex(max(0, self.display.findData(c.monitor)))
         self.fps.set_value(c.fps); self.res.setCurrentIndex(max(0, self.res.findData(c.resolution))); self.qual.set_value(c.quality)
         self.cursor.setChecked(c.cursor); self.game.setChecked(c.game_audio); self.mic.setChecked(c.mic)
+        self.voice.setChecked(c.voice_chat); self.denoise.setChecked(c.mic_denoise)
         self.mode.set_value(c.capture_mode); self.auto_rec.setChecked(c.auto_record); self.auto_rep.setChecked(c.auto_replay)
         self.auto_clip.setChecked(c.auto_clip); self.keep.setChecked(c.keep_session); self.anyfs.setChecked(c.any_fullscreen)
         self.maxc.setValue(c.max_clips); self.badge.setChecked(c.show_badge); self.livep.setChecked(c.live_preview)
         self._was_auto = c.auto_record
         self.micg.setValue(c.mic_gain); self.sync.setValue(c.sync_offset); self.rlen.set_value(c.replay_seconds)
-        self.hk_rec.setText(c.hotkey_record); self.hk_rep.setText(c.hotkey_replay)
+        self.hk_rec.setText(c.hotkey_record); self.hk_rep.setText(c.hotkey_replay); self.hk_bm.setText(c.hotkey_bookmark)
         self.folder.setText(c.out_folder()); self.cont.set_value(c.container); self.autohl.setChecked(c.auto_highlights)
         self._loading = False
-        self.keys_lbl.setText(f"Hotkeys work in-game:  {c.hotkey_record} record  ·  {c.hotkey_replay} save replay")
+        self.keys_lbl.setText(f"In-game:  {c.hotkey_record} record  ·  {c.hotkey_replay} save replay  ·  {c.hotkey_bookmark} bookmark")
         self.refresh_recent()
 
     def _apply(self, *_):
@@ -933,6 +959,7 @@ class RecordPanel(Panel):
         c.resolution = self.res.currentData() or "Native"; c.quality = self.qual.value() or 21
         c.encoder = self.enc.currentData() or "auto"; c.cursor = self.cursor.isChecked()
         c.game_audio, c.mic = self.game.isChecked(), self.mic.isChecked()
+        c.voice_chat, c.mic_denoise = self.voice.isChecked(), self.denoise.isChecked()
         c.mic_gain, c.sync_offset = self.micg.value(), self.sync.value()
         c.replay_seconds = self.rlen.value() or 60; c.container = self.cont.value() or "mp4"
         c.auto_highlights = self.autohl.isChecked()
@@ -941,7 +968,7 @@ class RecordPanel(Panel):
         c.keep_session = self.keep.isChecked(); c.any_fullscreen = self.anyfs.isChecked(); c.max_clips = self.maxc.value()
         was_auto = getattr(self, "_was_auto", c.auto_record)
         c.show_badge = self.badge.isChecked(); c.live_preview = self.livep.isChecked()
-        for le, attr in ((self.hk_rec, "hotkey_record"), (self.hk_rep, "hotkey_replay")):
+        for le, attr in ((self.hk_rec, "hotkey_record"), (self.hk_rep, "hotkey_replay"), (self.hk_bm, "hotkey_bookmark")):
             t = le.text().strip()
             if t and hotkeys.parse(t) is None:
                 self.win.toast(f"“{t}” isn't a valid hotkey", "warn"); le.setText(getattr(c, attr))
@@ -952,7 +979,7 @@ class RecordPanel(Panel):
         if c.auto_record and not was_auto:
             self.win.auto_record_enabled()           # game already running? start its session now
         self._was_auto = c.auto_record
-        self.keys_lbl.setText(f"Hotkeys work in-game:  {c.hotkey_record} record  ·  {c.hotkey_replay} save replay")
+        self.keys_lbl.setText(f"In-game:  {c.hotkey_record} record  ·  {c.hotkey_replay} save replay  ·  {c.hotkey_bookmark} bookmark")
 
     def _add_game(self):
         f, _ = QFileDialog.getOpenFileName(self, "Pick the game's .exe", "C:\\", "Programs (*.exe)")
@@ -967,7 +994,35 @@ class RecordPanel(Panel):
             self.preview.setPixmap(pm.scaled(self.preview.width(), self.preview.height(), Qt.KeepAspectRatio,
                                              Qt.SmoothTransformation))
 
+    def _save_profile(self, *_):
+        g = getattr(self, "_prof_game", "")
+        if not g or getattr(self, "_prof_loading", False):
+            return
+        for w in (self.p_fps, self.p_res, self.p_q):
+            w.setEnabled(self.prof_on.isChecked())
+        if self.prof_on.isChecked():
+            self.cfg.profiles[g] = {"fps": self.p_fps.currentData(), "resolution": self.p_res.currentData(),
+                                    "quality": self.p_q.currentData()}
+        else:
+            self.cfg.profiles.pop(g, None)
+        self.win.settings["rec"] = asdict_safe(self.cfg); self.win._save_settings()
+        self.win.apply_rec_config()
+
     def show_game(self, game):
+        self._prof_game = game.name if game else ""
+        self.prof_box.setVisible(bool(game))
+        if game:
+            self._prof_loading = True
+            p = self.cfg.profiles.get(game.name)
+            self.prof_on.setText(f"Custom settings for {game.name}")
+            self.prof_on.setChecked(bool(p))
+            p = p or {"fps": self.cfg.fps, "resolution": self.cfg.resolution, "quality": self.cfg.quality}
+            self.p_fps.setCurrentIndex(max(0, self.p_fps.findData(p["fps"])))
+            self.p_res.setCurrentIndex(max(0, self.p_res.findData(p["resolution"])))
+            self.p_q.setCurrentIndex(max(0, self.p_q.findData(p["quality"])))
+            for w in (self.p_fps, self.p_res, self.p_q):
+                w.setEnabled(bool(self.cfg.profiles.get(game.name)))
+            self._prof_loading = False
         if game:
             kind = "fullscreen" if game.fullscreen else f"windowed {game.rect[2]}×{game.rect[3]}"
             self.detected.setText(f"🎮  {game.name}")
@@ -1008,6 +1063,7 @@ class RecordPanel(Panel):
         self.replay_chk.blockSignals(True); self.replay_chk.setChecked(rep); self.replay_chk.blockSignals(False)
         lv = st.get("levels", {})
         self.game_lvl.set_level(lv.get("Game", 0)); self.mic_lvl.set_level(lv.get("Mic", 0))
+        self.voice_lvl.set_level(lv.get("Voice chat", 0))
         if rec or rep:
             self.health.setText(f"{st['fps']:.0f} fps · {st['drops']} dropped · {' · '.join([engine.ENCODERS.get(st['encoder'].split(' · ')[0], st['encoder'].split(' · ')[0])] + st['encoder'].split(' · ')[1:])}")
         else:

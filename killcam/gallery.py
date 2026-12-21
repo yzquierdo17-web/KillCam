@@ -37,6 +37,8 @@ KIND_STYLE = {                 # badge text colour, background
     "session": ("🎮", "#B197FC", "rgba(177,151,252,0.16)"),
     "replay": ("⟲", "#8CE99A", "rgba(140,233,154,0.16)"),
     "share": ("↗", "#63E6BE", "rgba(99,230,190,0.16)"),
+    "final": ("🎬", "#E599F7", "rgba(229,153,247,0.16)"),
+    "bookmark": ("★", "#FFD43B", "rgba(255,212,59,0.16)"),
     "trim": ("✂", "#FFD8A8", "rgba(255,216,168,0.16)"),
 }
 
@@ -56,6 +58,7 @@ class Entry:
     moment: str = ""           # win/multi/streak/shot/kill/gunfight for clips
     duration: float = 0.0
     session: str = ""          # parent session for clips
+    fav: bool = False
     frames: list = field(default_factory=list)   # frame files for hover scrub
 
 
@@ -91,7 +94,8 @@ def scan(root: str) -> list[Entry]:
                         kind = m["kind"]; break
                 else:
                     low = label.lower()
-                    kind = ("win" if "victory" in low else "multi" if "kill" in low and any(
+                    kind = ("bookmark" if "bookmark" in low else "final" if "killcam" in low else
+                            "win" if "victory" in low else "multi" if "kill" in low and any(
                         w in low for w in ("double", "triple", "quad", "multi")) else "streak" if "streak" in low
                         else "shot" if "shot" in low else "gunfight" if "gunfight" in low else "kill")
                 out.append(Entry(p, "clip", game, mt, label, kind, session=session))
@@ -232,6 +236,14 @@ class CardDelegate(QStyledItemDelegate):
         br = QRectF(tr.x() + 8, tr.y() + 8, min(w, tr.width() - 16), 22)
         p.setPen(Qt.NoPen); p.setBrush(QColor(12, 13, 18, 215)); p.drawRoundedRect(br, 11, 11)
         p.setPen(QColor(col)); p.drawText(br, Qt.AlignCenter, text)
+        # favourite star (top-right); always shown when starred, on hover otherwise
+        if e.fav or lift > 0.05:
+            sc = QRectF(tr.right() - 38, tr.y() + 6, 30, 30)
+            p.setPen(Qt.NoPen); p.setBrush(QColor(12, 13, 18, 200)); p.drawEllipse(sc)
+            fs = QFont("Segoe UI Symbol", 13); p.setFont(fs)
+            p.setPen(QColor("#FFD43B") if e.fav else QColor(255, 255, 255, int(200 * lift)))
+            p.drawText(sc, Qt.AlignCenter, "★" if e.fav else "☆")
+            p.setFont(f)
         # play glyph on hover
         if lift > 0.05 and frac is None:
             c = tr.center()
@@ -250,7 +262,21 @@ class CardDelegate(QStyledItemDelegate):
         p.restore()
 
 
+def star_rect(item_rect) -> QRectF:
+    r = QRectF(item_rect).adjusted(6, 6, -6, -6)
+    tw = r.width() - 16
+    return QRectF(r.x() + 8 + tw - 38, r.y() + 8 + 6, 30, 30)
+
+
 class CardList(QListWidget):
+    def mousePressEvent(self, ev):
+        idx = self.indexAt(ev.position().toPoint())
+        if idx.isValid() and ev.button() == Qt.LeftButton and \
+                star_rect(self.visualRect(idx)).adjusted(-4, -8, 4, 4).contains(ev.position()):
+            self.g.toggle_fav(idx.data(Qt.UserRole))
+            ev.accept(); return
+        super().mousePressEvent(ev)
+
     def __init__(self, gallery):
         super().__init__()
         self.g = gallery
@@ -308,6 +334,8 @@ class Viewer(QWidget):
         self.b_share = text_button("Quick share", "export", self._share)
         top.addWidget(text_button("Edit in Killcam", "film", self._edit, "accent"))
         top.addWidget(self.b_share)
+        self.b_fav = text_button("Favorite", "check", lambda: self.entry and self.g.toggle_fav(self.entry))
+        top.addWidget(self.b_fav)
         top.addWidget(icon_button("folder", "Show in folder", lambda: self.entry and self.g.win.reveal(self.entry.path)))
         top.addWidget(icon_button("trash", "Delete", self._delete))
         lay.addLayout(top)
@@ -338,9 +366,14 @@ class Viewer(QWidget):
         self.trim_lbl.setText(""); self.b_trim.setEnabled(False)
         self.title.setText(e.label if e.kind == "clip" else os.path.splitext(os.path.basename(e.path))[0])
         self.sub.setText(" · ".join(x for x in (e.game, time.strftime("%b %d, %I:%M %p", time.localtime(e.mtime))) if x))
+        self.sync_fav()
         self.player.setSource(QUrl.fromLocalFile(engine.preview_path(e.path)))
         self.player.play()
         self.b_play.setIcon(icons.icon("pause", "#ECEDF2"))
+
+    def sync_fav(self):
+        if self.entry:
+            self.b_fav.setText("★ Favorited" if self.entry.fav else "☆ Favorite")
 
     def stop(self):
         self.player.stop()
@@ -440,12 +473,13 @@ class Gallery(QWidget):
         self.search = QLineEdit(); self.search.setPlaceholderText("Search clips…"); self.search.setFixedWidth(220)
         self.search.textChanged.connect(lambda _: self._fill())
         head.addWidget(self.search)
+        head.addWidget(text_button("Today's montage", "sparkles", self.todays_montage, "accent"))
         head.addWidget(text_button("Open folder", "folder", lambda: self.win.reveal(self.root())))
         head.addWidget(icon_button("replay", "Refresh", self.reload))
         lay.addLayout(head)
         fil = QHBoxLayout()
-        self.kind_chips = Chips([("All", "all"), ("🔥 Highlights", "clip"), ("🎮 Sessions", "session"),
-                                 ("⟲ Replays", "replay"), ("↗ Shared", "share")], "all")
+        self.kind_chips = Chips([("All", "all"), ("★ Favorites", "fav"), ("🔥 Highlights", "clip"),
+                                 ("🎮 Sessions", "session"), ("⟲ Replays", "replay"), ("↗ Shared", "share")], "all")
         self.kind_chips.changed.connect(lambda _: self._fill())
         fil.addWidget(self.kind_chips)
         self.game_box = QHBoxLayout(); fil.addLayout(self.game_box); fil.addStretch()
@@ -474,6 +508,41 @@ class Gallery(QWidget):
     def root(self):
         return self.win.panels["record"].cfg.out_folder()
 
+    def _libfile(self):
+        return os.path.join(self.root(), ".killcam-library.json")
+
+    def favorites(self) -> set:
+        import json
+        try:
+            with open(self._libfile(), encoding="utf-8") as f:
+                rel = json.load(f).get("favorites", [])
+            return {os.path.normpath(os.path.join(self.root(), r)) for r in rel}
+        except Exception:
+            return set()
+
+    def _save_favs(self, favs: set):
+        import json
+        data = {"favorites": sorted(os.path.relpath(p, self.root()) for p in favs if os.path.exists(p))}
+        try:
+            with open(self._libfile(), "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=1)
+        except OSError as ex:
+            self.win.toast(f"Couldn't save favourites: {ex}", "error")
+
+    def toggle_fav(self, e: Entry):
+        if not e:
+            return
+        favs = self.favorites()
+        p = os.path.normpath(e.path)
+        e.fav = p not in favs
+        (favs.add if e.fav else favs.discard)(p)
+        self._save_favs(favs)
+        self.list.viewport().update()
+        if self.stack.currentIndex() == 1:
+            self.viewer.sync_fav()
+        if (self.kind_chips.value() or "all") == "fav" and not e.fav:
+            self._fill()
+
     def reload(self):
         self.entries = scan(self.root())
         old = self.by_path
@@ -482,6 +551,9 @@ class Gallery(QWidget):
             if o and abs(o.mtime - e.mtime) < 1:
                 e.duration, e.frames = o.duration, o.frames
         self.by_path = {e.path: e for e in self.entries}
+        favs = self.favorites()
+        for e in self.entries:
+            e.fav = os.path.normpath(e.path) in favs
         games = sorted({e.game for e in self.entries if e.game})
         if self.game_chips:
             self.game_chips.setParent(None)
@@ -497,7 +569,8 @@ class Gallery(QWidget):
         k = self.kind_chips.value() or "all"
         g = self.game_chips.value() if self.game_chips else "all"
         q = self.search.text().strip().lower()
-        return [e for e in self.entries if (k == "all" or e.kind == k or (k == "share" and e.kind == "trim")) and (g in (None, "all") or e.game == g)
+        return [e for e in self.entries if (k == "all" or e.kind == k or (k == "share" and e.kind == "trim")
+                                            or (k == "fav" and e.fav)) and (g in (None, "all") or e.game == g)
                 and (not q or q in (e.label + " " + os.path.basename(e.path) + " " + e.game).lower())]
 
     def _fill(self):
@@ -588,10 +661,24 @@ class Gallery(QWidget):
         if e.kind == "session":
             from . import moments as M
             sess = M.load_session(e.path)
+        self._share_items(m, e, sess)
+        m.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+
+    def _share_items(self, m: QMenu, e: Entry, sess=None):
+        m.addAction(icons.icon("copy"), "Copy video — paste into Discord (Ctrl+V)", lambda: self.win.copy_file(e.path))
+        if self.win.settings.get("discord_webhook"):
+            m.addAction(icons.icon("send"), "Post to my Discord channel", lambda: self.win.post_discord(e.path))
+        m.addSeparator()
         for lab, preset, mb in [("Discord · under 10 MB", "x720", 10), ("Discord Nitro · 50 MB", "yt1080", 50),
                                 ("TikTok / Shorts / Reels · 9:16", "vert_blur", 0), ("YouTube 1080p60", "yt1080", 0)]:
             m.addAction(lab, lambda p=preset, mb=mb, lab=lab: self.win.quick_share(e.path, p, mb, lab, sess))
-        m.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+        m.addSeparator()
+        v = m.addAction("Include voice chat"); v.setCheckable(True)
+        v.setChecked(self.win.settings.get("share_voice", True))
+        v.toggled.connect(lambda on: (self.win.settings.__setitem__("share_voice", on), self.win._save_settings()))
+        b = m.addAction("Add my branding"); b.setCheckable(True)
+        b.setChecked(self.win.settings.get("brand_on", False))
+        b.toggled.connect(lambda on: (self.win.settings.__setitem__("brand_on", on), self.win._save_settings()))
 
     def delete(self, e: Entry) -> bool:
         if QMessageBox.question(self, "Delete", f"Permanently delete {os.path.basename(e.path)}? This can't be undone.") \
@@ -615,6 +702,19 @@ class Gallery(QWidget):
         self.reload()
         return True
 
+    def todays_montage(self):
+        """Best plays of the day, cut to the beat (if music is set in Audio), opened in the editor."""
+        import datetime
+        today = datetime.date.today()
+        is_today = lambda e: datetime.date.fromtimestamp(e.mtime) == today
+        clips = [e for e in self.entries if e.kind == "clip" and is_today(e)]
+        src = clips or [e for e in self.entries if e.kind in ("session", "replay") and is_today(e)]
+        if not src:
+            self.win.toast("Nothing captured today yet — play a match first", "warn"); return
+        favs = [e for e in src if e.fav]
+        src = sorted(favs + [e for e in src if not e.fav], key=lambda e: e.mtime)[:30]
+        self.win.make_montage([e.path for e in src], f"Today's montage — {today:%b %d}")
+
     def _context(self, pos):
         it = self.list.itemAt(pos)
         if not it:
@@ -622,13 +722,12 @@ class Gallery(QWidget):
         e: Entry = it.data(Qt.UserRole)
         m = QMenu(self)
         m.addAction(icons.icon("play"), "Open", lambda: self.open(e))
+        m.addAction("★ Remove from favorites" if e.fav else "☆ Add to favorites", lambda: self.toggle_fav(e))
         m.addAction(icons.icon("film"), "Edit in Killcam", lambda: self.edit(e))
         if e.kind == "session":
             m.addAction(icons.icon("sparkles"), "Find best moments", lambda: self.win.process_session(e.path, e.game))
-        sh = m.addMenu(icons.icon("export"), "Quick share")
-        for lab, preset, mb in [("Discord · under 10 MB", "x720", 10), ("TikTok / Shorts · 9:16", "vert_blur", 0),
-                                ("YouTube 1080p60", "yt1080", 0)]:
-            sh.addAction(lab, lambda p=preset, mb=mb, lab=lab: self.win.quick_share(e.path, p, mb, lab, None))
+        sh = m.addMenu(icons.icon("export"), "Share")
+        self._share_items(sh, e, None)
         m.addAction(icons.icon("folder"), "Show in folder", lambda: self.win.reveal(e.path))
         m.addSeparator()
         m.addAction(icons.icon("trash"), "Delete", lambda: self.delete(e))

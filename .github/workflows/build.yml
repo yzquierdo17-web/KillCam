@@ -46,7 +46,7 @@ jobs:
         shell: pwsh
         run: |
           if ("${{ github.ref_type }}" -eq "tag") { $v = "${{ github.ref_name }}".TrimStart("v") }
-          else { $v = "3.3.${{ github.run_number }}" }
+          else { $v = "3.4.${{ github.run_number }}" }
           "version=$v" >> $env:GITHUB_OUTPUT
           "VERSION = `"$v`"" | Set-Content -Encoding utf8 killcam\_version.py
 
@@ -136,7 +136,7 @@ jobs:
           name: Killcam ${{ steps.ver.outputs.version }}
           prerelease: ${{ github.ref_type != 'tag' }}
           body: |
-            **New in 3.1:** gameplay recorder with Instant Replay (in-game hotkeys, game + mic tracks, GPU encoding), tray icon, more export formats (MOV, MKV, WebM, GIF · H.264/H.265/AV1/VP9/ProRes · Discord size targets · 4:5, 21:9, 1440p vertical), clip right-click menu, update notifications.
+            **New in 3.4:** Alt+F8 bookmarks, Black Ops 6 / Warzone / Delta Force tuned detection (Final Killcam, extractions, squad wipes), Discord voice on its own track, mic noise suppression, per-game profiles, storage limit, start with Windows, favourites, Today's montage, copy/post to Discord, gamertag branding, automatic updates.
 
             **Install:** download `KillcamSetup-${{ steps.ver.outputs.version }}.exe` and run it.
             **No install:** download the portable zip, unzip it and run `Killcam.exe`.
@@ -144,3 +144,12 @@ jobs:
           files: |
             dist/KillcamSetup-*.exe
             dist/Killcam-*-portable.zip
+
+      - name: Publish to the public update feed (optional)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          if (-not $env:GH_TOKEN) { Write-Host "RELEASES_TOKEN not set: skipping the public update feed"; exit 0 }
+          $v = "${{ steps.ver.outputs.version }}"
+          gh release create "v$v" (Get-ChildItem dist\KillcamSetup-*.exe).FullName --repo yzquierdo17-web/KillCam-releases --title "Killcam $v" --notes "Killcam $v — installs automatically from inside the app."

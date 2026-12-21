@@ -117,7 +117,9 @@ class Inspector(QWidget):
         t, f = _form()
         self.vol = SliderRow(0, 2, 0.01, 1.0, "{:.0%}")
         self.mute = QCheckBox("Mute game audio")
-        f.addRow("Volume", self.vol); f.addRow("", self.mute)
+        self.vvol = SliderRow(0, 2, 0.01, 1.0, "{:.0%}")
+        self.vvol.setToolTip("Discord / voice chat level — only for Killcam recordings with a Voice chat track")
+        f.addRow("Volume", self.vol); f.addRow("Voice chat", self.vvol); f.addRow("", self.mute)
         f.addRow(muted("Fades on the Look tab fade the audio too. Music lives in the Audio panel."))
         self.tabs.addTab(t, "Audio")
 
@@ -125,7 +127,7 @@ class Inspector(QWidget):
             w.valueChanged.connect(lambda *_: self._emit("Edit clip"))
         for w in (self.speed, self.color, self.font_, self.tpos, self.tanim):
             w.currentIndexChanged.connect(lambda *_: self._emit("Edit clip"))
-        for w in (self.zoom, self.zx, self.zy, self.tsize, self.vol, self.rs, self.kz, self.kx, self.ky):
+        for w in (self.zoom, self.zx, self.zy, self.tsize, self.vol, self.vvol, self.rs, self.kz, self.kx, self.ky):
             w.valueChanged.connect(lambda *_: self._emit("Adjust"))
         for w in (self.text, self.label):
             w.textChanged.connect(lambda *_: self._emit("Edit text"))
@@ -159,7 +161,7 @@ class Inspector(QWidget):
             self.tcolor.set_color(ts.color); self.tout.set_color(ts.outline); self.tbox.setChecked(ts.box)
             self.tpos.setCurrentText(ts.position); self.tanim.setCurrentText(ts.anim)
             self.tstart.setValue(ts.start); self.tdur.setValue(ts.duration)
-            self.vol.setValue(c.volume); self.mute.setChecked(c.mute)
+            self.vol.setValue(c.volume); self.mute.setChecked(c.mute); self.vvol.setValue(c.voice_volume)
             r = c.ramp or {}
             self.ramp_on.setChecked(bool(r)); self.rs.setValue(r.get("speed", 0.35))
             self.rh.setValue(r.get("hold", 0.8)); self.re.setValue(r.get("ease", 0.35))
@@ -209,7 +211,7 @@ class Inspector(QWidget):
         c.text = TextStyle(self.text.text(), self.font_.currentText(), self.tsize.value(), self.tcolor.color,
                            self.tout.color, self.tbox.isChecked(), self.tpos.currentText(), self.tanim.currentText(),
                            self.tstart.value(), self.tdur.value())
-        c.volume = self.vol.value(); c.mute = self.mute.isChecked()
+        c.volume = self.vol.value(); c.mute = self.mute.isChecked(); c.voice_volume = self.vvol.value()
         if self.ramp_on.isChecked():
             at = c.ramp.get("at") if c.ramp else None
             if at is None or not (c.start < at < c.end):

@@ -1,9 +1,11 @@
 ; Killcam installer (Inno Setup 6). Built by .github/workflows/build.yml
 #ifndef AppVersion
-  #define AppVersion "3.3.0"
+  #define AppVersion "3.4.0"
 #endif
 
 [Setup]
+CloseApplications=force
+RestartApplications=no
 AppId={{60E8BD16-37B6-44BB-8740-E46639CF5121}
 AppName=Killcam
 AppVersion={#AppVersion}
@@ -44,3 +46,5 @@ Root: HKA; Subkey: "Software\Classes\Killcam.Project\shell\open\command"; ValueT
 
 [Run]
 Filename: "{app}\Killcam.exe"; Description: "Launch Killcam"; Flags: nowait postinstall skipifsilent
+; in-app auto-update runs the installer silently: start Killcam again afterwards
+Filename: "{app}\Killcam.exe"; Flags: nowait runasoriginaluser; Check: WizardSilent
