@@ -273,6 +273,9 @@ class VideoCapture:
         self.encoder = pick_encoder(self.cfg.encoder)
         cmd = [engine.FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *self._input(),
                *_enc_args(self.encoder, self.cfg.quality, self.cfg.fps), "-an",
+               # constant frame rate: Desktop Duplication only delivers changed frames, and a VFR
+               # passthrough into MKV stretched the timeline on real hardware; CFR keeps A/V locked
+               "-fps_mode", "cfr", "-r", str(self.cfg.fps),
                "-progress", "pipe:1", "-stats_period", "0.25"]
         if ring_dir:
             cmd += ["-f", "segment", "-segment_time", str(SEG), "-segment_format", "mpegts",

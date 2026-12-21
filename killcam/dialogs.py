@@ -297,7 +297,11 @@ class StartDialog(QDialog):
                                   ("Open project…", "folder", "open", None)]:
             b = text_button(lab, ic, lambda _=False, k=key: self._pick(k), obj); b.setMinimumHeight(40); ll.addWidget(b)
         ll.addStretch()
-        ll.addWidget(muted("v3.0"))
+        try:
+            from ._version import VERSION as _v
+        except Exception:
+            _v = "dev"
+        ll.addWidget(muted(f"v{_v}"))
         right = QWidget(); rl = QVBoxLayout(right); rl.setContentsMargins(26, 30, 26, 26)
         rl.addWidget(section("Recent projects"))
         self.list = QListWidget()

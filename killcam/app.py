@@ -926,8 +926,12 @@ def selftest_record() -> int:
     try:
         rec.start_recording(); _t.sleep(5); p1 = rec.stop_recording()
         i1 = engine.probe(p1)
-        lines.append(f"recording={os.path.basename(p1)} dur={i1.duration:.2f} {i1.width}x{i1.height} tracks={i1.audio_tracks}")
-        ok &= i1.duration > 3
+        nf = engine._run([engine.FFPROBE, "-v", "error", "-select_streams", "v", "-count_packets", "-show_entries",
+                          "stream=nb_read_packets", "-of", "csv=p=0", p1]).stdout.decode().strip()
+        nf = int(nf or 0)
+        lines.append(f"recording={os.path.basename(p1)} dur={i1.duration:.2f} {i1.width}x{i1.height} "
+                     f"frames={nf} (expect ~{int(i1.duration * cfg.fps)}) tracks={i1.audio_tracks}")
+        ok &= i1.duration > 3 and abs(nf - i1.duration * cfg.fps) <= cfg.fps * 0.25
         rec.replay_on(); _t.sleep(11); p2 = rec.save_replay()
         i2 = engine.probe(p2)
         lines.append(f"replay={os.path.basename(p2)} dur={i2.duration:.2f} tracks={i2.audio_tracks}")

@@ -787,7 +787,7 @@ class RecordPanel(Panel):
         self.lay.addLayout(f)
         self.lay.addWidget(section("Audio"))
         g = QFormLayout(); g.setVerticalSpacing(8)
-        self.game = QCheckBox("Game & system sound"); self.mic = QCheckBox("Microphone")
+        self.game = QCheckBox("Game && system sound"); self.mic = QCheckBox("Microphone")
         self.mic.setToolTip("Recorded on its own track — captions use it for much better accuracy")
         self.micg = SliderRow(0, 2, 0.05, 1.0, "{:.0%}")
         self.sync = QDoubleSpinBox(); self.sync.setRange(-1, 1); self.sync.setSingleStep(0.02); self.sync.setSuffix(" s")
