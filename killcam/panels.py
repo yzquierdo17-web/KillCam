@@ -1101,6 +1101,8 @@ class LibraryPanel(Panel):
         self.b_edit.setEnabled(has); self.b_montage.setEnabled(has); self.b_find.setEnabled(vid and not self._busy)
         for b in (self.b_share, self.b_show, self.b_del):
             b.setEnabled(bool(d))
+        if self._busy:
+            return                                  # keep showing the scan's progress text
         if not d:
             self.info.setText("Select a session or clip.")
         elif d["type"] == "clip":

@@ -84,10 +84,25 @@ def _engine():
     return _ocr
 
 
+# Menus, lobbies and challenge lists use the same words as medals ("GET 5 HEADSHOTS WITH SHOTGUNS",
+# "DAILY CHALLENGE: 3 DOUBLE KILLS"). Real medals and banners are short and never phrased as tasks.
+NOT_EVENT = re.compile(r"\b(GET|EARN|WITH|USING|CHALLENGES?|DAILY|WEEKLY|REWARDS?|UNLOCKS?|UNLOCKED|LEVEL|TIER|"
+                       r"COMPLETE \d|PROGRESS|CAMO|MASTERY|OPERATOR|LOADOUT|EQUIP|PURCHASE|STORE|BATTLE ?PASS|"
+                       r"XP|PLAYLIST|PARTY|INVITE|SETTINGS|PRESS|HOLD)\b")
+TASK_COUNT = re.compile(r"\b\d+\s+(HEADSHOTS|KILLS|ELIMINATIONS|DOUBLE|TRIPLE|MULTI|LONGSHOTS|MEDALS|WINS|MATCHES|GAMES)\b")
+
+
+def is_menu_text(up: str) -> bool:
+    if NOT_EVENT.search(up) or TASK_COUNT.search(up) or "/" in up:
+        return True
+    words = [w for w in up.split() if not w.startswith("+")]
+    return len(words) > 4                           # medals/banners are 1-4 words
+
+
 def classify(text: str) -> Optional[Event]:
     """Map one OCR string to an event (t filled in by the caller)."""
     up = re.sub(r"\s+", " ", text.upper()).strip()
-    if len(up) < 2:
+    if len(up) < 2 or is_menu_text(up):
         return None
     if any(d in up for d in DEATH):
         return Event(0, "death", up)
@@ -112,12 +127,42 @@ REGIONS = {"feed": (0.0, 0.0, 1.0, 0.3, 0.7),           # both kill feeds + top 
            "center": (0.15, 0.12, 0.85, 0.75, 0.75)}     # medals, hit text, VICTORY banners
 
 
+_GPU_DECODE_OK = [engine.IS_WIN]
+
+
 def _frames(path: str, fps: float, width: int, keyframes_only: bool):
-    """Yield (t, BGR frame) sampled ~fps per second at the given width."""
+    """Yield (t, BGR frame) sampled ~fps per second at the given width.
+
+    On Windows the video is decoded on the GPU (D3D11VA, works on NVIDIA/AMD/Intel) and frames are
+    dropped *before* they leave the GPU, so a 1440p120 recording costs about as much as a 1 fps video."""
+    if _GPU_DECODE_OK[0]:
+        n = 0
+        try:
+            for item in _frames_impl(path, fps, width, keyframes_only, gpu=True):
+                n += 1
+                yield item
+        except _DecodeFailed:
+            pass
+        if n:
+            return
+        _GPU_DECODE_OK[0] = False                     # fall back to CPU decode for the rest of the session
+    yield from _frames_impl(path, fps, width, keyframes_only, gpu=False)
+
+
+class _DecodeFailed(Exception):
+    pass
+
+
+def _frames_impl(path: str, fps: float, width: int, keyframes_only: bool, gpu: bool):
     info = engine.probe(path)
     h = int(round(width * info.height / max(info.width, 1) / 2)) * 2
-    vf = f"scale={width}:{h}" if keyframes_only else f"fps={fps},scale={width}:{h}"
-    cmd = [engine.FFMPEG, "-v", "error", "-hwaccel", "auto"]
+    pick = "" if keyframes_only else f"fps={fps},"
+    if gpu:
+        vf = f"{pick}hwdownload,format=nv12,scale={width}:{h}"
+        cmd = [engine.FFMPEG, "-v", "error", "-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11"]
+    else:
+        vf = f"{pick}scale={width}:{h}"
+        cmd = [engine.FFMPEG, "-v", "error", "-hwaccel", "auto"]
     if keyframes_only:
         cmd += ["-skip_frame", "nokey"]
     sync = ["-fps_mode", "passthrough"] if engine.ffmpeg_major() >= 5 else ["-vsync", "0"]
@@ -146,7 +191,8 @@ def _frames(path: str, fps: float, width: int, keyframes_only: bool):
         t = times[k] if len(times) > k else k / max(fps, 1e-6)
         k += 1
         yield t, np.frombuffer(buf, np.uint8).reshape(h, width, 3)
-    p.wait()
+    if p.wait() != 0 and gpu and k == 0:
+        raise _DecodeFailed()
 
 
 def _keyframe_interval(path: str) -> float:
@@ -301,12 +347,19 @@ def build_moments(events: list[Event], audio_peaks: list, duration: float,
     moments.sort(key=lambda m: m.start)
     merged: list[Moment] = []
     for m in moments:
-        if merged and m.start <= merged[-1].end + 0.5:
+        both_fights = merged and merged[-1].kind == "gunfight" and m.kind == "gunfight"
+        too_long = both_fights and max(merged[-1].end, m.end) - merged[-1].start > 16.0
+        if merged and m.start <= merged[-1].end + 0.5 and not too_long:
             a = merged[-1]
             best = a if a.score >= m.score else m
             merged[-1] = Moment(a.start, max(a.end, m.end), best.peak, best.kind, best.label,
                                 min(1.0, max(a.score, m.score) + 0.05), max(a.kills, m.kills), a.texts + m.texts)
         else:
+            if too_long and m.start < merged[-1].end:          # chained gunfire: split, no overlap
+                m = Moment(merged[-1].end, m.end, max(m.peak, merged[-1].end), m.kind, m.label, m.score,
+                           m.kills, m.texts)
+                if m.end - m.start < 3:
+                    continue
             merged.append(m)
     return sorted(merged, key=lambda m: -m.score)
 
@@ -391,7 +444,13 @@ def clip_session(video: str, game: str = "", max_clips: int = 12, min_score: flo
     """Analyse a recording and save its best moments as separate clips next to it."""
     prog = on_progress or (lambda f, m: None)
     moments = analyze(video, on_progress=lambda f, m: prog(0.8 * f, m), should_cancel=should_cancel)
-    best = [m for m in moments if m.score >= min_score][:max_clips]
+    # On-screen plays (multi-kills, streaks, wins, headshots, kills) always qualify. Audio-only "gunfights"
+    # are a weaker signal (menu music, explosions near you), so only strong ones are clipped.
+    plays = [m for m in moments if m.kind != "gunfight" and m.score >= min_score]
+    fights = [m for m in moments if m.kind == "gunfight"]
+    fights = [m for m in fights if m.score >= 0.4][:2] if plays else \
+        [m for m in fights if m.score >= 0.33][:max(3, max_clips // 3)]
+    best = sorted(plays + fights, key=lambda m: -m.score)[:max_clips]
     best.sort(key=lambda m: m.start)
     folder = os.path.join(os.path.dirname(video), os.path.splitext(os.path.basename(video))[0] + " - Highlights")
     clips = []
