@@ -51,6 +51,23 @@ FFMPEG = os.environ.get("KILLCAM_FFMPEG") or _find_tool("ffmpeg")
 FFPROBE = os.environ.get("KILLCAM_FFPROBE") or _find_tool("ffprobe")
 
 
+@lru_cache(maxsize=1)
+def ffmpeg_major() -> int:
+    try:
+        out = subprocess.run([FFMPEG, "-hide_banner", "-version"], capture_output=True, text=True,
+                             stdin=subprocess.DEVNULL, creationflags=_NO_WINDOW).stdout
+        tok = out.split()[2]                      # "ffmpeg version 8.0-essentials_build ..."
+        digits = "".join(ch for ch in tok.split(".")[0] if ch.isdigit())
+        return int(digits) if digits else 99      # git builds ("N-12345-g...") are newest
+    except Exception:
+        return 6
+
+
+def filter_script_args(path: str) -> list[str]:
+    """FFmpeg 7+ reads a graph file with -/filter_complex; 8 removed -filter_complex_script."""
+    return ["-/filter_complex", path] if ffmpeg_major() >= 7 else ["-filter_complex_script", path]
+
+
 def app_data_dir() -> str:
     base = os.environ.get("APPDATA") if IS_WIN else os.path.expanduser("~/.local/share")
     d = os.path.join(base or tempfile.gettempdir(), "Killcam")
@@ -650,7 +667,7 @@ def build_export(project: Project, out_path: str) -> ExportPlan:
     with open(script, "w", encoding="utf-8") as f:
         f.write(";\n".join(graph))
 
-    cmd += ["-filter_complex_script", script, "-map", "[vout]", "-map", "[aout]",
+    cmd += [*filter_script_args(script), "-map", "[vout]", "-map", "[aout]",
             *_video_codec_args(project.encoder, project.quality),
             "-pix_fmt", "yuv420p", "-r", str(FPS), "-g", str(FPS * 2),
             "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-movflags", "+faststart",
