@@ -5,3 +5,4 @@ bin/
 build/
 dist/
 *.spec
+killcam/_version.py

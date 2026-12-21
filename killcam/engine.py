@@ -103,7 +103,27 @@ PRESETS = {p.key: p for p in [
     Preset("vert_crop", "Shorts / TikTok / Reels  ·  9:16 center crop", 1080, 1920, "crop", 180),
     Preset("square", "Square  ·  1:1", 1080, 1080, "blur"),
     Preset("x720", "Twitter/X · Discord  ·  720p", 1280, 720, "pad"),
+    Preset("vert_1440", "Shorts / TikTok  ·  9:16 1440p (sharpest)", 1440, 2560, "blur", 180),
+    Preset("vert_720", "Shorts / TikTok  ·  9:16 720p (small file)", 720, 1280, "blur", 180),
+    Preset("ig_feed", "Instagram feed  ·  4:5", 1080, 1350, "blur"),
+    Preset("cinema", "Cinematic ultrawide  ·  21:9", 2560, 1080, "crop"),
+    Preset("source", "Match source  ·  original size", 0, 0, "pad"),
 ]}
+
+def preset_size(project) -> tuple[int, int]:
+    """Output size; 'source' follows the first clip (even dimensions, capped at 4K)."""
+    pre = PRESETS[project.preset]
+    if pre.width:
+        return pre.width, pre.height
+    for c in project.clips:
+        try:
+            i = probe(c.path)
+            k = min(1.0, 3840 / max(i.width, 1), 2160 / max(i.height, 1))
+            return max(2, int(i.width * k) // 2 * 2), max(2, int(i.height * k) // 2 * 2)
+        except Exception:
+            pass
+    return 1920, 1080
+
 
 COLOR_GRADES = {
     "None": "",
@@ -341,8 +361,14 @@ class Project:
     music_duck: bool = True         # lower music while the game is loud
     beat_pulse: float = 0.0         # 0 = off, else zoom amount per beat (e.g. 0.05)
     loudness: bool = True           # normalise to -14 LUFS (YouTube/TikTok target)
-    encoder: str = "libx264"
+    encoder: str = "libx264"        # legacy (v1-v3.0); see vcodec/use_gpu
     quality: int = 20
+    container: str = "mp4"
+    vcodec: str = "h264"
+    use_gpu: bool = True
+    target_mb: int = 0              # 0 = quality mode; else fit the file under this size
+    gif_width: int = 480
+    gif_fps: int = 15
     overlays: list[Overlay] = field(default_factory=list)
     captions: CaptionSettings = field(default_factory=CaptionSettings)
     transcripts: dict = field(default_factory=dict)   # source path -> [[start, end, word], ...]
@@ -393,6 +419,11 @@ class Project:
         if p.transition == "none":
             p.transition = "None"
         p.clips, p.overlays, p.captions = clips, overlays, caps
+        if "vcodec" not in d:                                  # pre-3.1 projects
+            p.vcodec = "hevc" if p.encoder.startswith(("hevc", "libx265")) else "h264"
+            p.use_gpu = True
+        if p.container not in CONTAINERS:
+            p.container = "mp4"
         p.transcripts = dict(p.transcripts or {})
         return p
 
@@ -452,6 +483,14 @@ class MediaInfo:
     has_audio: bool
     vcodec: str = ""
     size_mb: float = 0.0
+    audio_tracks: tuple = ()              # titles, e.g. ("Mix", "Game", "Mic") for Killcam recordings
+
+    def track(self, name: str) -> Optional[int]:
+        """Index of the audio track with this title (case-insensitive), or None."""
+        for i, t in enumerate(self.audio_tracks):
+            if t.lower() == name.lower():
+                return i
+        return None
 
 
 @lru_cache(maxsize=256)
@@ -469,7 +508,9 @@ def probe(path: str) -> MediaInfo:
         duration=float(d["format"].get("duration") or v.get("duration") or 0),
         width=int(v["width"]), height=int(v["height"]), fps=round(fps, 2),
         has_audio=any(s["codec_type"] == "audio" for s in d["streams"]),
-        vcodec=v.get("codec_name", ""), size_mb=float(d["format"].get("size", 0)) / 1e6)
+        vcodec=v.get("codec_name", ""), size_mb=float(d["format"].get("size", 0)) / 1e6,
+        audio_tracks=tuple((s.get("tags", {}).get("title") or s.get("tags", {}).get("handler_name") or "").strip()
+                           for s in d["streams"] if s["codec_type"] == "audio"))
 
 
 @lru_cache(maxsize=256)
@@ -488,8 +529,9 @@ def _cache_key(path: str, *extra) -> str:
     return hashlib.sha1(raw.encode()).hexdigest()[:16]
 
 
-def _decode_audio(path: str, sr: int) -> np.ndarray:
-    r = _run([FFMPEG, "-v", "error", "-i", path, "-vn", "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"])
+def _decode_audio(path: str, sr: int, track: Optional[int] = None) -> np.ndarray:
+    m = ["-map", f"0:a:{track}"] if track is not None else []
+    r = _run([FFMPEG, "-v", "error", "-i", path, *m, "-vn", "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"])
     return np.frombuffer(r.stdout, dtype=np.int16).astype(np.float32) / 32768.0
 
 
@@ -574,7 +616,7 @@ def find_highlights(path: str, max_count: int = 10, before: float = 4.0, after: 
 
     if info.has_audio:
         sr = 16000
-        pcm = _decode_audio(path, sr)
+        pcm = _decode_audio(path, sr, info.track("Game"))       # Killcam recordings: game audio only
         if on_progress:
             on_progress(0.35)
         hop = sr // rate
@@ -647,16 +689,34 @@ def find_highlights(path: str, max_count: int = 10, before: float = 4.0, after: 
 
 
 # ======================================================================= encoders
-ENCODERS = {   # key: (label, codec args builder)
-    "libx264": "H.264  ·  CPU (best compatibility)",
-    "libx265": "H.265/HEVC  ·  CPU (smaller files)",
-    "h264_nvenc": "H.264  ·  NVIDIA GPU",
-    "hevc_nvenc": "H.265  ·  NVIDIA GPU",
-    "h264_amf": "H.264  ·  AMD GPU",
-    "hevc_amf": "H.265  ·  AMD GPU",
+ENCODERS = {
+    "libx264": "H.264  ·  CPU", "h264_nvenc": "H.264  ·  NVIDIA GPU", "h264_amf": "H.264  ·  AMD GPU",
     "h264_qsv": "H.264  ·  Intel Quick Sync",
+    "libx265": "H.265  ·  CPU", "hevc_nvenc": "H.265  ·  NVIDIA GPU", "hevc_amf": "H.265  ·  AMD GPU",
     "hevc_qsv": "H.265  ·  Intel Quick Sync",
+    "libsvtav1": "AV1  ·  CPU (SVT)", "libaom-av1": "AV1  ·  CPU (AOM, slow)", "av1_nvenc": "AV1  ·  NVIDIA RTX 40+",
+    "av1_amf": "AV1  ·  AMD RX 7000+", "av1_qsv": "AV1  ·  Intel Arc",
+    "libvpx-vp9": "VP9  ·  CPU", "prores_ks": "ProRes 422 HQ  ·  CPU",
 }
+
+VCODECS = {   # key: (label, GPU encoders in preference order, CPU fallbacks)
+    "h264": ("H.264 — plays everywhere", ["h264_nvenc", "h264_amf", "h264_qsv"], ["libx264"]),
+    "hevc": ("H.265 / HEVC — half the size, same quality", ["hevc_nvenc", "hevc_amf", "hevc_qsv"], ["libx265"]),
+    "av1": ("AV1 — smallest files, newest devices", ["av1_nvenc", "av1_amf", "av1_qsv"], ["libsvtav1", "libaom-av1"]),
+    "vp9": ("VP9 — web / WebM", [], ["libvpx-vp9"]),
+    "prores": ("Apple ProRes 422 HQ — for further editing", [], ["prores_ks"]),
+}
+
+CONTAINERS = {  # key: (label, extension, allowed codecs)
+    "mp4": ("MP4", "mp4", ["h264", "hevc", "av1"]),
+    "mov": ("QuickTime MOV", "mov", ["h264", "hevc", "prores"]),
+    "mkv": ("Matroska MKV", "mkv", ["h264", "hevc", "av1", "vp9"]),
+    "webm": ("WebM", "webm", ["vp9", "av1"]),
+    "gif": ("Animated GIF", "gif", []),
+}
+
+TARGET_SIZES = {0: "Best quality (no limit)", 10: "Discord · under 10 MB", 25: "Discord Nitro Basic · 25 MB",
+                50: "50 MB", 100: "100 MB", 500: "Discord Nitro · 500 MB"}
 
 
 @lru_cache(maxsize=1)
@@ -668,7 +728,7 @@ def detect_encoders() -> list[str]:
     for enc in ENCODERS:
         if f" {enc} " not in listed:
             continue
-        if enc.startswith("lib"):
+        if enc.startswith(("lib", "prores")):
             ok.append(enc)
             continue
         t = _run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "color=s=256x256:d=0.1", "-frames:v", "2",
@@ -678,18 +738,43 @@ def detect_encoders() -> list[str]:
     return ok
 
 
-def _video_codec_args(enc: str, q: int) -> list[str]:
+def choose_encoder(vcodec: str, use_gpu: bool = True) -> str:
+    avail = detect_encoders()
+    label, gpus, cpus = VCODECS.get(vcodec, VCODECS["h264"])
+    for e in (gpus if use_gpu else []) + cpus:
+        if e in avail:
+            return e
+    return "libx264"
+
+
+def available_codecs() -> list[str]:
+    avail = set(detect_encoders())
+    return [k for k, (_, g, c) in VCODECS.items() if avail & set(g + c)]
+
+
+def _video_codec_args(enc: str, q: int, kbps: int = 0) -> list[str]:
+    """q: 16 (max) .. 26 (small). kbps > 0 = target bitrate mode."""
+    br = ["-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.25)}k", "-bufsize", f"{kbps * 2}k"] if kbps else []
     if enc == "libx264":
-        return ["-c:v", "libx264", "-preset", "medium", "-crf", str(q), "-profile:v", "high"]
+        return ["-c:v", enc, "-preset", "medium", "-profile:v", "high"] + (br or ["-crf", str(q)])
     if enc == "libx265":
-        return ["-c:v", "libx265", "-preset", "medium", "-crf", str(q + 2), "-tag:v", "hvc1"]
+        return ["-c:v", enc, "-preset", "medium", "-tag:v", "hvc1"] + (br or ["-crf", str(q + 2)])
     if enc.endswith("nvenc"):
-        a = ["-c:v", enc, "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", str(q + 1), "-b:v", "0"]
+        a = ["-c:v", enc, "-preset", "p5", "-tune", "hq"] +             (["-rc", "vbr"] + br if kbps else ["-rc", "vbr", "-cq", str(q + 1 if enc.startswith("h") else q + 3), "-b:v", "0"])
         return a + (["-tag:v", "hvc1"] if enc.startswith("hevc") else [])
     if enc.endswith("amf"):
-        return ["-c:v", enc, "-quality", "quality", "-rc", "cqp", "-qp_i", str(q), "-qp_p", str(q + 2)]
+        a = ["-c:v", enc, "-quality", "quality"] +             (["-rc", "vbr_peak"] + br if kbps else ["-rc", "cqp", "-qp_i", str(q), "-qp_p", str(q + 2)])
+        return a + (["-tag:v", "hvc1"] if enc.startswith("hevc") else [])
     if enc.endswith("qsv"):
-        return ["-c:v", enc, "-preset", "slower", "-global_quality", str(q + 2)]
+        return ["-c:v", enc, "-preset", "slower"] + (br or ["-global_quality", str(q + 2)]) +                (["-tag:v", "hvc1"] if enc.startswith("hevc") else [])
+    if enc == "libsvtav1":
+        return ["-c:v", enc, "-preset", "8"] + (br or ["-crf", str(q + 12)])
+    if enc == "libaom-av1":
+        return ["-c:v", enc, "-cpu-used", "6", "-row-mt", "1"] + (br or ["-crf", str(q + 12), "-b:v", "0"])
+    if enc == "libvpx-vp9":
+        return ["-c:v", enc, "-deadline", "good", "-cpu-used", "3", "-row-mt", "1"] + (br or ["-crf", str(q + 12), "-b:v", "0"])
+    if enc == "prores_ks":
+        return ["-c:v", enc, "-profile:v", "3", "-vendor", "apl0"]
     return ["-c:v", "libx264", "-crf", str(q)]
 
 
@@ -785,7 +870,7 @@ def build_export(project: Project, out_path: str) -> ExportPlan:
     if not project.clips:
         raise ValueError("The timeline is empty")
     pre = PRESETS[project.preset]
-    W, H, FPS = pre.width, pre.height, project.fps
+    (W, H), FPS = preset_size(project), project.fps
     tmp = tempfile.mkdtemp(prefix="killcam_")
     n = len(project.clips)
     T = project.transition_length()
@@ -957,15 +1042,44 @@ def build_export(project: Project, out_path: str) -> ExportPlan:
     else:
         graph.append("[amix]alimiter=limit=0.95[aout]")
 
+    cont = project.container if project.container in CONTAINERS else "mp4"
+    if cont == "gif":                                   # palette-optimised GIF, no audio
+        gw = max(64, int(project.gif_width) // 2 * 2)
+        graph.append(f"[vout]fps={project.gif_fps},scale={gw}:-2:flags=lanczos,split[g1][g2];"
+                     f"[g1]palettegen=stats_mode=diff:max_colors=200[pal];"
+                     f"[g2][pal]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle[vgif]")
+        graph.append("[aout]anullsink")
     script = os.path.join(tmp, "graph.txt")
     with open(script, "w", encoding="utf-8") as f:
         f.write(";\n".join(graph))
+    if cont == "gif":
+        cmd += [*filter_script_args(script), "-map", "[vgif]", "-loop", "0", "-t", f"{total:.3f}",
+                "-progress", "pipe:1", "-nostats", "-f", "gif", out_path]
+        return ExportPlan(cmd, total, tmp)
+    vcodec = project.vcodec if project.vcodec in CONTAINERS[cont][2] else CONTAINERS[cont][2][0]
+    enc = choose_encoder(vcodec, project.use_gpu)
+    audio_k = 128 if project.target_mb else 256
+    kbps = 0
+    if project.target_mb and total > 0:
+        kbps = max(120, int(project.target_mb * 8192 * 0.94 / total) - audio_k)
+    if cont == "webm":
+        acodec = ["-c:a", "libopus", "-b:a", f"{audio_k}k"]
+    elif vcodec == "prores":
+        acodec = ["-c:a", "pcm_s16le"]
+    else:
+        acodec = ["-c:a", "aac", "-b:a", f"{audio_k}k"]
+    pix = ["-pix_fmt", "yuv422p10le"] if enc == "prores_ks" else ["-pix_fmt", "yuv420p"]
     cmd += [*filter_script_args(script), "-map", "[vout]", "-map", "[aout]",
-            *_video_codec_args(project.encoder, project.quality),
-            "-pix_fmt", "yuv420p", "-r", str(FPS), "-g", str(FPS * 2),
-            "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-movflags", "+faststart",
-            "-t", f"{total:.3f}", "-progress", "pipe:1", "-nostats", out_path]
+            *_video_codec_args(enc, project.quality, kbps), *pix, "-r", str(FPS), "-g", str(FPS * 2),
+            *acodec, "-ar", "48000"]
+    if cont in ("mp4", "mov"):
+        cmd += ["-movflags", "+faststart"]
+    cmd += ["-t", f"{total:.3f}", "-progress", "pipe:1", "-nostats", out_path]
     return ExportPlan(cmd, total, tmp)
+
+
+def output_ext(project) -> str:
+    return CONTAINERS.get(project.container, CONTAINERS["mp4"])[1]
 
 
 def run_export(project: Project, out_path: str,
@@ -1015,7 +1129,7 @@ def export_clips_separately(project: Project, folder: str, base: str = "highligh
         single = copy.deepcopy(project)
         single.clips = [copy.deepcopy(c)]
         single.overlays = []
-        out = os.path.join(folder, f"{base}_{i + 1:02d}{'_' + c.label.lower() if c.label else ''}.mp4")
+        out = os.path.join(folder, f"{base}_{i + 1:02d}{'_' + c.label.lower() if c.label else ''}.{output_ext(project)}")
         run_export(single, out,
                    (lambda f, e, i=i: on_progress((i + f) / n, -1)) if on_progress else None,
                    should_cancel)

@@ -1,0 +1,633 @@
+"""Gameplay recorder with Instant Replay.
+
+Windows: video via FFmpeg Desktop Duplication (ddagrab, the same API OBS uses; gdigrab fallback)
+with GPU encoding; game audio via WASAPI loopback and the mic via WASAPI (PyAudioWPatch).
+Elsewhere (and in tests) a synthetic "test" backend stands in for screen and audio.
+
+Audio and video are captured separately and lined up by wall-clock timestamps:
+  * video start time = wall time when FFmpeg reports output time t  minus  t
+  * audio frame index = (wall time - audio start) * sample rate  (silence gaps are zero-filled,
+    because WASAPI loopback delivers nothing while no sound is playing)
+Recordings get up to three audio tracks: Mix (what viewers hear), Game, Mic — the editor uses
+Mix, captions use Mic, highlight detection uses Game.
+"""
+from __future__ import annotations
+
+import csv
+import glob
+import math
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import wave
+from collections import deque
+from dataclasses import dataclass, asdict, field
+from datetime import datetime
+from typing import Callable, Optional
+
+import numpy as np
+
+from . import engine
+
+SEG = 2  # replay segment length (s)
+
+
+@dataclass
+class RecConfig:
+    monitor: int = 0
+    fps: int = 60
+    resolution: str = "Native"            # Native | 1440p | 1080p | 720p
+    encoder: str = "auto"
+    quality: int = 21                     # lower = better
+    cursor: bool = False
+    game_audio: bool = True
+    mic: bool = False
+    mic_gain: float = 1.0
+    replay_seconds: int = 60
+    folder: str = ""
+    container: str = "mp4"                # mp4 | mkv
+    sync_offset: float = 0.0              # + delays audio (s)
+    hotkey_record: str = "F9"
+    hotkey_replay: str = "F10"
+    auto_highlights: bool = True
+
+    def out_folder(self) -> str:
+        f = self.folder or os.path.join(os.path.expanduser("~"), "Videos", "Killcam")
+        os.makedirs(f, exist_ok=True)
+        return f
+
+
+# ============================================================ audio
+class AudioTrack:
+    """Thread-safe capture buffer: ring for Instant Replay + optional WAV file for recordings."""
+
+    def __init__(self, name: str, sr: int, ring_seconds: float):
+        self.name, self.sr = name, sr
+        self.lock = threading.Lock()
+        self.ring: deque = deque()
+        self.ring_frames = 0
+        self.ring_max = int((ring_seconds + 15) * sr)
+        self.t0: Optional[float] = None          # wall time of frame 0
+        self.total = 0                            # frames since t0
+        self.level = 0.0
+        self.file: Optional[wave.Wave_write] = None
+        self.file_path = ""
+        self.file_start = 0                       # frame index where the file begins
+
+    def set_ring(self, seconds: float):
+        with self.lock:
+            self.ring_max = int((seconds + 15) * self.sr)
+
+    def push(self, block: np.ndarray, now: Optional[float] = None):
+        """block: int16 (n, 2)."""
+        now = time.perf_counter() if now is None else now
+        n = len(block)
+        with self.lock:
+            if self.t0 is None:
+                self.t0 = now - n / self.sr
+            missing = int((now - self.t0) * self.sr) - (self.total + n)
+            if missing > self.sr * 0.04:          # device went quiet -> fill the gap with silence
+                self._append(np.zeros((missing, 2), np.int16))
+            self._append(block)
+            if n:
+                self.level = 0.8 * self.level + 0.2 * min(1.0, float(np.abs(block).max()) / 32767)
+
+    def fill_silence(self, now: Optional[float] = None):
+        now = time.perf_counter() if now is None else now
+        with self.lock:
+            if self.t0 is None:
+                return
+            missing = int((now - self.t0) * self.sr) - self.total - int(self.sr * 0.05)
+            if missing > self.sr * 0.1:
+                self._append(np.zeros((missing, 2), np.int16))
+                self.level *= 0.5
+
+    def _append(self, b: np.ndarray):
+        self.ring.append(b); self.ring_frames += len(b); self.total += len(b)
+        while self.ring_frames - len(self.ring[0]) > self.ring_max:
+            self.ring_frames -= len(self.ring.popleft())
+        if self.file:
+            self.file.writeframes(b.tobytes())
+
+    def start_file(self, path: str):
+        with self.lock:
+            self.file = wave.open(path, "wb")
+            self.file.setnchannels(2); self.file.setsampwidth(2); self.file.setframerate(self.sr)
+            self.file_path, self.file_start = path, self.total
+
+    def stop_file(self) -> tuple[str, float]:
+        """-> (path, wall time of the file's first frame)"""
+        with self.lock:
+            if self.file:
+                self.file.close(); self.file = None
+            t = (self.t0 or 0) + self.file_start / self.sr
+            return self.file_path, t
+
+    def slice_wall(self, w0: float, dur: float) -> np.ndarray:
+        """Audio from wall time w0 for dur seconds (zero-padded where unavailable)."""
+        with self.lock:
+            if self.t0 is None:
+                return np.zeros((int(dur * self.sr), 2), np.int16)
+            data = np.concatenate(list(self.ring)) if self.ring else np.zeros((0, 2), np.int16)
+            ring_start = self.total - len(data)
+            a = int(round((w0 - self.t0) * self.sr)) - ring_start
+        n = int(round(dur * self.sr))
+        out = np.zeros((n, 2), np.int16)
+        s0, s1 = max(0, a), min(len(data), a + n)
+        if s1 > s0:
+            out[s0 - a:s1 - a] = data[s0:s1]
+        return out
+
+
+class _TestAudio(threading.Thread):
+    """Synthetic source: game = tone bursts, mic = gated noise. Real-time paced."""
+
+    def __init__(self, track: AudioTrack, kind: str):
+        super().__init__(daemon=True)
+        self.track, self.kind, self.stop_ev = track, kind, threading.Event()
+
+    def run(self):
+        sr, n, k = self.track.sr, 960, 0
+        t_start = time.perf_counter()
+        while not self.stop_ev.is_set():
+            t = (k * n + np.arange(n)) / sr
+            if self.kind == "game":
+                x = 0.4 * np.sin(2 * np.pi * 220 * t) * ((t % 1.0) < 0.15)
+            else:
+                x = 0.2 * np.random.randn(n) * ((t % 2.0) < 0.6)
+            b = (np.stack([x, x], 1) * 32767).astype(np.int16)
+            k += 1
+            target = t_start + k * n / sr
+            time.sleep(max(0.0, target - time.perf_counter()))
+            self.track.push(b)
+
+    def stop(self):
+        self.stop_ev.set()
+
+
+class _WasapiAudio:
+    """PyAudioWPatch: loopback of the default speakers (game) or the default mic."""
+
+    def __init__(self, track: AudioTrack, kind: str, device_name: str = ""):
+        import pyaudiowpatch as pyaudio
+        self.pa = pyaudio.PyAudio()
+        wasapi = self.pa.get_host_api_info_by_type(pyaudio.paWASAPI)
+        if kind == "game":
+            dev = self.pa.get_device_info_by_index(wasapi["defaultOutputDevice"])
+            if not dev.get("isLoopbackDevice"):
+                for lb in self.pa.get_loopback_device_info_generator():
+                    if dev["name"] in lb["name"]:
+                        dev = lb; break
+                else:
+                    raise RuntimeError("No loopback device for the default speakers")
+        else:
+            dev = self.pa.get_device_info_by_index(wasapi["defaultInputDevice"])
+        self.dev = dev
+        ch = max(1, int(dev["maxInputChannels"]))
+        track.sr = int(dev["defaultSampleRate"])
+        track.ring_max = int(track.ring_max / 48000 * track.sr) if track.sr != 48000 else track.ring_max
+        self.ch, self.track = ch, track
+
+        def cb(in_data, frame_count, time_info, status):
+            x = np.frombuffer(in_data, dtype=np.int16).reshape(-1, ch)
+            if ch == 1:
+                st = np.repeat(x, 2, axis=1)
+            elif ch == 2:
+                st = x
+            else:                                 # surround -> stereo (L+.7C, R+.7C)
+                c = x[:, 2].astype(np.int32) * 7 // 10
+                st = np.clip(np.stack([x[:, 0] + c, x[:, 1] + c], 1), -32768, 32767).astype(np.int16)
+            track.push(np.ascontiguousarray(st))
+            return (None, pyaudio.paContinue)
+        self.stream = self.pa.open(format=pyaudio.paInt16, channels=ch, rate=track.sr, input=True,
+                                   frames_per_buffer=int(track.sr / 100), input_device_index=dev["index"],
+                                   stream_callback=cb)
+        self.stream.start_stream()
+
+    def stop(self):
+        try:
+            self.stream.stop_stream(); self.stream.close()
+        finally:
+            self.pa.terminate()
+
+
+# ============================================================ video
+def ddagrab_available() -> bool:
+    r = engine._run([engine.FFMPEG, "-hide_banner", "-h", "filter=ddagrab"])
+    return engine.IS_WIN and b"ddagrab" in r.stdout and b"Unknown" not in r.stdout
+
+
+def pick_encoder(pref: str = "auto") -> str:
+    encs = engine.detect_encoders()
+    if pref != "auto" and pref in encs:
+        return pref
+    for e in ("h264_nvenc", "h264_amf", "h264_qsv", "libx264"):
+        if e in encs:
+            return e
+    return "libx264"
+
+
+def _enc_args(enc: str, q: int, fps: int) -> list[str]:
+    g = ["-g", str(fps * SEG), "-keyint_min", str(fps * SEG), "-sc_threshold", "0"] if enc == "libx264" \
+        else ["-g", str(fps * SEG)]
+    if enc.endswith("nvenc"):
+        return ["-c:v", enc, "-preset", "p4", "-tune", "ll", "-rc", "vbr", "-cq", str(q), "-b:v", "0",
+                "-forced-idr", "1"] + g
+    if enc.endswith("amf"):
+        return ["-c:v", enc, "-usage", "lowlatency", "-quality", "balanced", "-rc", "cqp",
+                "-qp_i", str(q), "-qp_p", str(q + 2)] + g
+    if enc.endswith("qsv"):
+        return ["-c:v", enc, "-preset", "veryfast", "-global_quality", str(q + 2), "-look_ahead", "0"] + g
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(q)] + g
+
+
+class VideoCapture:
+    """One FFmpeg capture process writing either a single MKV or a replay ring of TS segments."""
+
+    def __init__(self, cfg: RecConfig, backend: str):
+        self.cfg, self.backend = cfg, backend
+        self.proc: Optional[subprocess.Popen] = None
+        self.t_v0: Optional[float] = None          # wall time of video t=0
+        self.fps = 0.0
+        self.drops = 0
+        self.out_time = 0.0
+        self.err: list[str] = []
+        self.encoder = ""
+
+    def _input(self) -> list[str]:
+        c = self.cfg
+        scale = {"1440p": ",scale=-2:1440", "1080p": ",scale=-2:1080", "720p": ",scale=-2:720"}.get(c.resolution, "")
+        if self.backend == "ddagrab":
+            return ["-filter_complex",
+                    f"ddagrab=output_idx={c.monitor}:framerate={c.fps}:draw_mouse={int(c.cursor)},"
+                    f"hwdownload,format=bgra{scale},format=nv12[v]", "-map", "[v]"]
+        if self.backend == "gdigrab":
+            return ["-f", "gdigrab", "-framerate", str(c.fps), "-draw_mouse", str(int(c.cursor)), "-i", "desktop",
+                    "-vf", f"pad=ceil(iw/2)*2:ceil(ih/2)*2{scale},format=nv12"]
+        return ["-re", "-f", "lavfi", "-i", f"testsrc2=s=1280x720:r={c.fps}", "-vf", f"format=nv12{scale}"]
+
+    def start(self, out: str, ring_dir: str = "", ring_count: int = 0):
+        self.encoder = pick_encoder(self.cfg.encoder)
+        cmd = [engine.FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *self._input(),
+               *_enc_args(self.encoder, self.cfg.quality, self.cfg.fps), "-an",
+               "-progress", "pipe:1", "-stats_period", "0.25"]
+        if ring_dir:
+            cmd += ["-f", "segment", "-segment_time", str(SEG), "-segment_format", "mpegts",
+                    "-segment_wrap", str(ring_count), "-reset_timestamps", "1",
+                    "-segment_list", os.path.join(ring_dir, "list.csv"), "-segment_list_type", "csv",
+                    os.path.join(ring_dir, "seg%03d.ts")]
+        else:
+            cmd += ["-f", "matroska", out]
+        self.t_v0, self.err = None, []
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     text=True, encoding="utf-8", errors="replace", creationflags=engine._NO_WINDOW)
+        threading.Thread(target=self._read, daemon=True).start()
+        threading.Thread(target=lambda: self.err.extend(self.proc.stderr), daemon=True).start()
+
+    def _read(self):
+        for line in self.proc.stdout:
+            k, _, v = line.strip().partition("=")
+            try:
+                if k == "out_time_us" and v not in ("N/A", ""):
+                    t = int(v) / 1e6
+                    if t > 0:
+                        est = time.perf_counter() - t
+                        # keep the earliest estimate (least delayed progress report)
+                        self.t_v0 = est if self.t_v0 is None else min(self.t_v0, est)
+                        self.out_time = t
+                elif k == "fps":
+                    self.fps = float(v)
+                elif k == "drop_frames":
+                    self.drops = int(v)
+            except ValueError:
+                pass
+
+    def running(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def wait_started(self, timeout=8.0) -> bool:
+        t = time.time()
+        while time.time() - t < timeout:
+            if self.t_v0 is not None:
+                return True
+            if self.proc.poll() is not None:
+                return False
+            time.sleep(0.05)
+        return False
+
+    def stop(self, timeout=10.0):
+        if not self.proc:
+            return
+        try:
+            self.proc.stdin.write("q"); self.proc.stdin.flush()
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill(); self.proc.wait()
+
+    def error_text(self) -> str:
+        return "".join(self.err[-15:]).strip()
+
+
+# ============================================================ mux
+def _write_wav(path: str, data: np.ndarray, sr: int):
+    with wave.open(path, "wb") as w:
+        w.setnchannels(2); w.setsampwidth(2); w.setframerate(sr); w.writeframes(data.tobytes())
+
+
+def mux(video: str, audio: list[tuple[str, str, float, int]], out: str, duration: float, mic_gain: float = 1.0,
+        container: str = "mp4"):
+    """audio: [(title, wav path, offset of video t=0 inside the wav (s), sr)].
+    Writes up to three tracks: Mix (all sources), then each source on its own."""
+    cmd = [engine.FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-i", video]
+    for _, path, off, _ in audio:
+        if off > 0:
+            cmd += ["-ss", f"{off:.4f}"]
+        cmd += ["-i", path]
+    n = len(audio)
+    fc, maps = [], ["-map", "0:v"]
+    for k, (title, _, off, _) in enumerate(audio):
+        pad = f"adelay={int(round(-off * 1000))}:all=1," if off < -0.001 else ""
+        gain = f"volume={mic_gain:.2f}," if title == "Mic" and abs(mic_gain - 1) > 1e-3 else ""
+        chain = f"[{k + 1}:a]{pad}{gain}aresample=48000,apad,atrim=0:{duration:.3f},asetpts=PTS-STARTPTS"
+        fc.append(chain + (f",asplit[c{k}][s{k}]" if n >= 2 else f"[s{k}]"))
+    if n >= 2:
+        fc.append("".join(f"[c{k}]" for k in range(n)) + f"amix=inputs={n}:duration=first:normalize=0,alimiter=limit=0.97[mix]")
+        maps += ["-map", "[mix]"]
+        titles = ["Mix"] + [a[0] for a in audio]
+    else:
+        titles = [a[0] for a in audio]
+    maps += sum((["-map", f"[s{k}]"] for k in range(n)), [])
+    meta = sum(([f"-metadata:s:a:{k}", f"title={t}", f"-metadata:s:a:{k}", f"handler_name={t}"]
+                for k, t in enumerate(titles)), [])
+    if fc:
+        cmd += ["-filter_complex", ";".join(fc)]
+    cmd += maps + ["-c:v", "copy"] + (["-c:a", "aac", "-b:a", "192k"] if n else []) + meta + ["-t", f"{duration:.3f}"]
+    if container == "mp4":
+        cmd += ["-movflags", "+faststart"]
+    r = engine._run(cmd + [out])
+    if r.returncode != 0:
+        raise RuntimeError("Mux failed: " + r.stderr.decode(errors="ignore")[-800:])
+    return out
+
+
+def _fmt_name(prefix: str, ext: str) -> str:
+    return f"{prefix} {datetime.now():%Y-%m-%d %H-%M-%S}.{ext}"
+
+
+# ============================================================ recorder
+class Recorder:
+    """Owns audio capture, the replay ring and full recordings. Thread-safe enough for a UI timer."""
+
+    def __init__(self, cfg: RecConfig, backend: str = "auto", log: Callable[[str], None] = lambda s: None):
+        self.cfg = cfg
+        if backend == "auto":
+            backend = ("ddagrab" if ddagrab_available() else "gdigrab") if engine.IS_WIN else "test"
+        self.backend = backend
+        self.log = log
+        self.tracks: dict[str, AudioTrack] = {}
+        self.sources: dict[str, object] = {}
+        self.audio_errors: dict[str, str] = {}
+        self.replay: Optional[VideoCapture] = None
+        self.replay_dir = ""
+        self.rec: Optional[VideoCapture] = None
+        self.rec_tmp = ""
+        self.rec_started = 0.0
+        self._watch = None
+        self._stop_watch = threading.Event()
+
+    # ---- audio
+    def _audio_needed(self):
+        return (self.replay and self.replay.running()) or (self.rec and self.rec.running())
+
+    def ensure_audio(self):
+        want = [k for k, on in (("Game", self.cfg.game_audio), ("Mic", self.cfg.mic)) if on]
+        for k in list(self.tracks):
+            if k not in want:
+                self._stop_track(k)
+        for k in want:
+            if k in self.tracks:
+                continue
+            tr = AudioTrack(k, 48000, self.cfg.replay_seconds)
+            try:
+                if self.backend == "test":
+                    src = _TestAudio(tr, "game" if k == "Game" else "mic"); src.start()
+                else:
+                    src = _WasapiAudio(tr, "game" if k == "Game" else "mic")
+                self.tracks[k], self.sources[k] = tr, src
+                self.audio_errors.pop(k, None)
+            except Exception as e:  # no device / no PyAudioWPatch
+                self.audio_errors[k] = str(e)
+                self.log(f"{k} audio unavailable: {e}")
+        if self._watch is None:
+            self._stop_watch.clear()
+            self._watch = threading.Thread(target=self._watchdog, daemon=True); self._watch.start()
+
+    def _watchdog(self):
+        while not self._stop_watch.wait(0.1):
+            for tr in list(self.tracks.values()):
+                tr.fill_silence()
+
+    def _stop_track(self, k):
+        src = self.sources.pop(k, None)
+        if src:
+            try:
+                src.stop()
+            except Exception:
+                pass
+        self.tracks.pop(k, None)
+
+    def stop_audio_if_idle(self):
+        if not self._audio_needed():
+            for k in list(self.tracks):
+                self._stop_track(k)
+            self._stop_watch.set(); self._watch = None
+
+    def levels(self) -> dict[str, float]:
+        return {k: t.level for k, t in self.tracks.items()}
+
+    # ---- instant replay
+    def replay_on(self) -> bool:
+        if self.replay and self.replay.running():
+            return True
+        self.ensure_audio()
+        for t in self.tracks.values():
+            t.set_ring(self.cfg.replay_seconds)
+        self.replay_dir = tempfile.mkdtemp(prefix="killcam_replay_")
+        count = int(math.ceil(self.cfg.replay_seconds / SEG)) + 3
+        self.replay = VideoCapture(self.cfg, self.backend)
+        self.replay.start("", self.replay_dir, count)
+        ok = self.replay.wait_started()
+        if not ok and self.backend == "ddagrab":              # e.g. no GPU / remote session -> GDI capture
+            self.log("Desktop Duplication failed, falling back to GDI capture")
+            self.replay.stop(2); self.backend = "gdigrab"
+            for f in glob.glob(os.path.join(self.replay_dir, "*")):
+                os.remove(f)
+            self.replay = VideoCapture(self.cfg, self.backend)
+            self.replay.start("", self.replay_dir, count)
+            ok = self.replay.wait_started()
+        if not ok:
+            err = self.replay.error_text()
+            self.replay_off()
+            raise RuntimeError(f"Instant Replay couldn't start capturing the screen. {err}")
+        return True
+
+    def replay_off(self):
+        if self.replay:
+            self.replay.stop(); self.replay = None
+        if self.replay_dir:
+            shutil.rmtree(self.replay_dir, ignore_errors=True); self.replay_dir = ""
+        self.stop_audio_if_idle()
+
+    def replay_active(self) -> bool:
+        return bool(self.replay and self.replay.running())
+
+    def save_replay(self, seconds: Optional[float] = None) -> str:
+        if not self.replay_active():
+            raise RuntimeError("Instant Replay is off")
+        seconds = seconds or self.cfg.replay_seconds
+        cap, d = self.replay, self.replay_dir
+        save_wall = time.perf_counter()
+        rows = []
+        try:
+            with open(os.path.join(d, "list.csv"), newline="") as f:
+                rows = [r for r in csv.reader(f) if len(r) >= 3]
+        except OSError:
+            pass
+        count = int(math.ceil(self.cfg.replay_seconds / SEG)) + 3
+        chosen = []          # (path, start_time)
+        if rows:
+            last_name, last_end = rows[-1][0], float(rows[-1][2])
+            idx = int(os.path.splitext(last_name)[0][3:])
+            cur = os.path.join(d, f"seg{(idx + 1) % count:03d}.ts")
+            if os.path.exists(cur) and os.path.getmtime(cur) >= os.path.getmtime(os.path.join(d, last_name)):
+                chosen.append((cur, last_end))
+            for r in reversed(rows):
+                if sum(1 for _ in chosen) * SEG >= seconds + SEG:
+                    break
+                p = os.path.join(d, r[0])
+                if os.path.exists(p) and all(p != c[0] for c in chosen):
+                    chosen.append((p, float(r[1])))
+            chosen.reverse()
+        else:
+            segs = sorted(glob.glob(os.path.join(d, "seg*.ts")), key=os.path.getmtime)
+            chosen = [(s, 0.0) for s in segs[-int(seconds / SEG + 1):]]
+        if not chosen:
+            raise RuntimeError("Nothing captured yet — wait a couple of seconds")
+        work = tempfile.mkdtemp(prefix="killcam_save_")
+        try:
+            lst = os.path.join(work, "list.txt")
+            with open(lst, "w", encoding="utf-8") as f:
+                for p, _ in chosen:
+                    cp = os.path.join(work, os.path.basename(p))
+                    shutil.copyfile(p, cp)                          # copy first: the ring keeps writing
+                    f.write(f"file '{cp.replace(chr(92), '/')}'\n")
+            vts = os.path.join(work, "video.ts")
+            r = engine._run([engine.FFMPEG, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst,
+                             "-c", "copy", vts])
+            if r.returncode != 0:
+                raise RuntimeError("Couldn't assemble the replay: " + r.stderr.decode(errors="ignore")[-400:])
+            dur = engine.media_duration(vts)
+            start_out = chosen[0][1]
+            trim = max(0.0, dur - seconds - SEG)                    # last `seconds` (+ up to one keyframe gap)
+            w0 = (cap.t_v0 or save_wall - dur) + start_out + trim + self.cfg.sync_offset
+            keep = dur - trim
+            if trim > 0.05:
+                v2 = os.path.join(work, "video2.ts")
+                engine._run([engine.FFMPEG, "-y", "-loglevel", "error", "-ss", f"{trim:.3f}", "-i", vts, "-c", "copy", v2])
+                if os.path.exists(v2) and engine.media_duration(v2) > 0.5:
+                    vts = v2
+                    keep = engine.media_duration(v2)
+                    w0 = (cap.t_v0 or save_wall - dur) + start_out + (dur - keep) + self.cfg.sync_offset
+            audio = []
+            for name in ("Game", "Mic"):
+                tr = self.tracks.get(name)
+                if tr:
+                    wav = os.path.join(work, f"{name}.wav")
+                    _write_wav(wav, tr.slice_wall(w0, keep), tr.sr)
+                    audio.append((name, wav, 0.0, tr.sr))
+            out = os.path.join(self.cfg.out_folder(), _fmt_name("Replay", self.cfg.container))
+            mux(vts, audio, out, keep, self.cfg.mic_gain, self.cfg.container)
+            return out
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    # ---- full recording
+    def recording(self) -> bool:
+        return bool(self.rec and self.rec.running())
+
+    def start_recording(self):
+        if self.recording():
+            return
+        self.ensure_audio()
+        self.rec_tmp = tempfile.mkdtemp(prefix="killcam_rec_")
+        for name, tr in self.tracks.items():
+            tr.start_file(os.path.join(self.rec_tmp, f"{name}.wav"))
+        self.rec = VideoCapture(self.cfg, self.backend)
+        self.rec.start(os.path.join(self.rec_tmp, "video.mkv"))
+        self.rec_started = time.perf_counter()
+        ok = self.rec.wait_started()
+        if not ok and self.backend == "ddagrab":
+            self.log("Desktop Duplication failed, falling back to GDI capture")
+            self.rec.stop(2); self.backend = "gdigrab"
+            self.rec = VideoCapture(self.cfg, self.backend)
+            self.rec.start(os.path.join(self.rec_tmp, "video.mkv"))
+            self.rec_started = time.perf_counter()
+            ok = self.rec.wait_started()
+        if not ok:
+            err = self.rec.error_text()
+            self.rec.stop(2); self.rec = None
+            for tr in self.tracks.values():
+                tr.stop_file()
+            shutil.rmtree(self.rec_tmp, ignore_errors=True)
+            self.stop_audio_if_idle()
+            raise RuntimeError(f"Couldn't start capturing the screen. {err}")
+
+    def elapsed(self) -> float:
+        return time.perf_counter() - self.rec_started if self.recording() else 0.0
+
+    def stop_recording(self) -> str:
+        if not self.rec:
+            raise RuntimeError("Not recording")
+        cap = self.rec
+        cap.stop()
+        files = {name: tr.stop_file() for name, tr in self.tracks.items()}
+        self.rec = None
+        self.stop_audio_if_idle()
+        vid = os.path.join(self.rec_tmp, "video.mkv")
+        try:
+            if not os.path.exists(vid) or engine.media_duration(vid) <= 0:
+                raise RuntimeError("The recording produced no video. " + cap.error_text())
+            dur = engine.media_duration(vid)
+            audio = []
+            for name, (path, a0) in files.items():
+                off = ((cap.t_v0 or a0) - a0) + self.cfg.sync_offset     # seconds into the wav where video t=0 is
+                audio.append((name, path, off, self.tracks[name].sr if name in self.tracks else 48000))
+            out = os.path.join(self.cfg.out_folder(), _fmt_name("Recording", self.cfg.container))
+            mux(vid, audio, out, dur, self.cfg.mic_gain, self.cfg.container)
+            return out
+        finally:
+            shutil.rmtree(self.rec_tmp, ignore_errors=True)
+
+    def status(self) -> dict:
+        cap = self.rec if self.recording() else (self.replay if self.replay_active() else None)
+        return {"recording": self.recording(), "elapsed": self.elapsed(), "replay": self.replay_active(),
+                "fps": cap.fps if cap else 0.0, "drops": cap.drops if cap else 0,
+                "encoder": cap.encoder if cap else "", "levels": self.levels(), "backend": self.backend,
+                "audio_errors": dict(self.audio_errors)}
+
+    def shutdown(self):
+        try:
+            if self.recording():
+                self.stop_recording()
+        except Exception:
+            pass
+        self.replay_off()
+        for k in list(self.tracks):
+            self._stop_track(k)
+        self._stop_watch.set()

@@ -1,8 +1,14 @@
-# Killcam 3.0 — Pro Gameplay Editor with an AI Director (Windows)
+# Killcam 3.1 — Record, Edit & AI-Direct Your Gameplay (Windows)
 
 Turn hours of Warzone, BO6 or any other gameplay into finished edits for TikTok, Shorts, Reels and YouTube.
 
 **Download:** grab `KillcamSetup-x.y.z.exe` from [Releases](../../releases). FFmpeg and the speech model engine are included.
+
+## 🔴 Record
+- **Record** the whole session (**F9**), or arm **Instant Replay** and press **F10** after a great play to save the last 15 s–5 min. The hotkeys work in-game.
+- Uses the same Desktop Duplication capture as OBS, with NVIDIA, AMD or Intel GPU encoding at 30, 60 or 120 fps, at native resolution or 1440p, 1080p or 720p.
+- Game audio and your mic are recorded on separate tracks (Mix, Game and Mic). Highlights listen to the game track and captions transcribe only your voice.
+- A tray icon, a REC indicator and live audio meters show what's happening. Saved clips land in Media automatically, and full recordings get scanned for highlights.
 
 ## ✨ AI Director
 - **Auto Edit** (offline and free): pick a style (Hype, Cinematic or Clean), a length and a format, then press *Generate*. Killcam:
@@ -29,7 +35,7 @@ Turn hours of Warzone, BO6 or any other gameplay into finished edits for TikTok,
 | **Text** | Impact, Bahnschrift and other fonts, outline, box, Pop and Slide animations, and timing. |
 | **Timeline** | Tracks: Titles, Video (filmstrip, keyframe diamonds, slow-mo zones), Overlays, Game audio (waveform), Music (beat grid) and Captions. Trim handles, drag to reorder, snapping, zoom. |
 | **Monitor** | **Source** shows the raw recording with In/Out marks and highlight markers. **Timeline** plays the live edit in the export shape, with text, captions, overlays, zoom and app safe areas. |
-| **Export** | Formats from 720p to 4K, at 30, 60 or 120 fps. Encoders: NVIDIA, AMD, Intel or CPU. Batch mode exports every clip as its own Short. |
+| **Export** | **MP4, MOV, MKV, WebM, GIF** · **H.264, H.265, AV1, VP9, ProRes** · Discord size targets (10, 25, 50 MB) · shapes 16:9 up to 4K, 9:16 (720p–1440p), 4:5, 1:1, 21:9 and *match source* · 24–120 fps · GPU encoding · batch export of every clip |
 
 Projects autosave every 30 seconds and recover after a crash. Undo and redo cover every edit. Your recordings are never changed.
 
@@ -53,10 +59,13 @@ Projects autosave every 30 seconds and recover after a crash. Undo and redo cove
 | Alt+1…6 | Switch panels |
 | Ctrl+L | Ask Claude |
 | Ctrl+E | Export |
+| F9 / F10 | Record / save Instant Replay (in-game, changeable) |
+| Ctrl+Shift+R | Start / stop recording |
 
 ## Code
 | File | What it contains |
 |---|---|
+| `recorder.py`, `hotkeys.py` | Screen + WASAPI audio capture, Instant Replay ring buffer, global hotkeys |
 | `engine.py` | Edit model and FFmpeg export graph (speed ramps, keyframes, overlays, captions, beat pulse, transitions, mix) |
 | `autoedit.py` | Offline AI Director |
 | `ai.py` | Claude tool-use assistant (21 editing tools, vision) |

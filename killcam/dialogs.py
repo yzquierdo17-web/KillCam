@@ -20,7 +20,7 @@ QUALITY = [("Maximum", 16), ("High", 19), ("Balanced", 22), ("Small file", 26)]
 class ExportDialog(QDialog):
     def __init__(self, project, parent=None, last_dir=""):
         super().__init__(parent)
-        self.setWindowTitle("Export"); self.setMinimumWidth(580)
+        self.setWindowTitle("Export"); self.setMinimumWidth(620)
         self.project = project
         self.worker = None
         self.out_path = ""
@@ -28,26 +28,53 @@ class ExportDialog(QDialog):
         h = QLabel("Export video"); h.setStyleSheet("font-size:16pt; font-weight:800;"); lay.addWidget(h)
         self.summary = muted(""); lay.addWidget(self.summary)
         f = QFormLayout(); f.setVerticalSpacing(10)
-        self.path = QLineEdit(os.path.join(last_dir or os.path.expanduser("~/Videos"), "killcam_edit.mp4"))
+        base = os.path.join(last_dir or os.path.join(os.path.expanduser("~"), "Videos"), "killcam_edit")
+        self.path = QLineEdit(f"{base}.{engine.output_ext(project)}")
         pr = QHBoxLayout(); pr.addWidget(self.path, 1); pr.addWidget(text_button("Browse…", "folder", self._browse))
         f.addRow("Save to", pr)
-        self.single = QRadioButton("Full edit as one video"); self.single.setChecked(True)
-        self.each = QRadioButton("Each clip as its own video (a batch of Shorts)")
+        self.single = QRadioButton("Full edit as one file"); self.single.setChecked(True)
+        self.each = QRadioButton("Each clip as its own file (a batch of Shorts)")
         mv = QVBoxLayout(); mv.addWidget(self.single); mv.addWidget(self.each); f.addRow("Output", mv)
         self.preset = QComboBox()
         for k, p in PRESETS.items():
             self.preset.addItem(p.label, k)
         self.preset.setCurrentIndex(self.preset.findData(project.preset))
-        self.fps = QComboBox(); self.fps.addItems(["30", "60", "120"]); self.fps.setCurrentText(str(project.fps))
-        self.enc = QComboBox(); self.enc.addItem("Detecting hardware encoders…", project.encoder); self.enc.setEnabled(False)
+        self.fps = QComboBox(); self.fps.addItems(["24", "30", "60", "120"]); self.fps.setCurrentText(str(project.fps))
+        f.addRow("Size", self.preset); f.addRow("Frame rate", self.fps)
+        lay.addLayout(f)
+
+        lay.addWidget(section("Format"))
+        g = QFormLayout(); g.setVerticalSpacing(10)
+        self.cont = QComboBox()
+        for k, (lab, ext, _) in engine.CONTAINERS.items():
+            self.cont.addItem(f"{lab}  (.{ext})", k)
+        self.cont.setCurrentIndex(max(0, self.cont.findData(project.container)))
+        self.codec = QComboBox()
+        self.gpu = QCheckBox("Use GPU encoder when available (much faster)"); self.gpu.setChecked(project.use_gpu)
         self.qual = QComboBox()
         for lab, q in QUALITY:
             self.qual.addItem(lab, q)
         self.qual.setCurrentIndex(min(range(len(QUALITY)), key=lambda i: abs(QUALITY[i][1] - project.quality)))
-        f.addRow("Format", self.preset); f.addRow("Frame rate", self.fps); f.addRow("Encoder", self.enc); f.addRow("Quality", self.qual)
+        self.size = QComboBox()
+        for mb, lab in engine.TARGET_SIZES.items():
+            self.size.addItem(lab, mb)
+        self.size.setCurrentIndex(max(0, self.size.findData(project.target_mb)))
+        self.gif_w = QComboBox()
+        for w_ in (320, 480, 640, 720, 960):
+            self.gif_w.addItem(f"{w_} px wide", w_)
+        self.gif_w.setCurrentIndex(max(0, self.gif_w.findData(project.gif_width)))
+        self.gif_fps = QComboBox()
+        for x in (10, 12, 15, 20, 25, 30):
+            self.gif_fps.addItem(f"{x} fps", x)
+        self.gif_fps.setCurrentIndex(max(0, self.gif_fps.findData(project.gif_fps)))
         self.loud = QCheckBox("Normalize loudness to −14 LUFS"); self.loud.setChecked(project.loudness)
-        f.addRow("Audio", self.loud)
-        lay.addLayout(f)
+        self.enc_lbl = muted("", False)
+        g.addRow("Container", self.cont); g.addRow("Codec", self.codec); g.addRow("", self.gpu)
+        g.addRow("Quality", self.qual); g.addRow("File size", self.size)
+        g.addRow("GIF size", self.gif_w); g.addRow("GIF frame rate", self.gif_fps)
+        g.addRow("Audio", self.loud); g.addRow("Encoder", self.enc_lbl)
+        self._grow = g
+        lay.addLayout(g)
         extras = []
         if project.music_path:
             extras.append(f"♪ {os.path.basename(project.music_path)}" + (" · beat pulse" if project.beat_pulse else ""))
@@ -64,30 +91,65 @@ class ExportDialog(QDialog):
         self.go = text_button("Export", "export", self._start, "accent")
         br.addWidget(self.reveal); br.addWidget(self.close_btn); br.addWidget(self.go)
         lay.addLayout(br)
-        self.preset.currentIndexChanged.connect(self._summary); self._summary()
-        self._det = Worker(lambda w: engine.detect_encoders()); self._det.done.connect(self._encoders); self._det.start()
+        self._avail = None
+        for w in (self.preset, self.cont, self.codec, self.size):
+            w.currentIndexChanged.connect(self._sync)
+        self.gpu.toggled.connect(self._sync)
+        self._fill_codecs(); self._sync()
+        self._det = Worker(lambda w: (engine.detect_encoders(), engine.available_codecs()))
+        self._det.done.connect(self._detected); self._det.start()
 
-    def _encoders(self, encs):
-        self.enc.clear()
-        for e in encs:
-            self.enc.addItem(ENCODERS[e], e)
-        gpu = next((e for e in encs if not e.startswith("lib") and e.startswith("h264")), None)
-        want = self.project.encoder if self.project.encoder in encs else (gpu or "libx264")
-        self.enc.setCurrentIndex(max(0, self.enc.findData(want))); self.enc.setEnabled(True)
+    def _detected(self, r):
+        self._avail = r
+        self._fill_codecs(); self._sync()
 
-    def _summary(self):
-        p = PRESETS[self.preset.currentData()]
-        self.summary.setText(f"{len(self.project.clips)} clips  ·  {fmt_short(self.project.total_length())}  ·  {p.width}×{p.height}")
+    def _fill_codecs(self):
+        cont = self.cont.currentData()
+        want = self.codec.currentData() or self.project.vcodec
+        allowed = engine.CONTAINERS[cont][2]
+        self.codec.blockSignals(True); self.codec.clear()
+        for k in allowed:
+            if self._avail is None or k in self._avail[1]:
+                self.codec.addItem(engine.VCODECS[k][0], k)
+        self.codec.setCurrentIndex(max(0, self.codec.findData(want)))
+        self.codec.blockSignals(False)
+
+    def _row(self, w, visible):
+        self._grow.setRowVisible(w, visible)
+
+    def _sync(self, *_):
+        if self.sender() is self.cont:
+            self._fill_codecs()
+            p = self.path.text()
+            self.path.setText(os.path.splitext(p)[0] + "." + engine.CONTAINERS[self.cont.currentData()][1])
+        gif = self.cont.currentData() == "gif"
+        for w, vis in ((self.codec, not gif), (self.gpu, not gif), (self.qual, not gif and not self.size.currentData()),
+                       (self.size, not gif), (self.gif_w, gif), (self.gif_fps, gif), (self.loud, not gif)):
+            self._row(w, vis)
+        pre = self.preset.currentData()
+        self.project.preset = pre
+        W, H = engine.preset_size(self.project)
+        self.summary.setText(f"{len(self.project.clips)} clips  ·  {fmt_short(self.project.total_length())}  ·  {W}×{H}")
+        if gif:
+            self.enc_lbl.setText("Palette-optimised GIF (no audio)")
+        elif self._avail is not None and self.codec.currentData():
+            enc = engine.choose_encoder(self.codec.currentData(), self.gpu.isChecked())
+            self.enc_lbl.setText(engine.ENCODERS.get(enc, enc))
+        else:
+            self.enc_lbl.setText("Detecting…")
 
     def _browse(self):
-        p, _ = QFileDialog.getSaveFileName(self, "Export to", self.path.text(), "MP4 video (*.mp4)")
+        ext = engine.CONTAINERS[self.cont.currentData()][1]
+        p, _ = QFileDialog.getSaveFileName(self, "Export to", self.path.text(), f"{ext.upper()} (*.{ext})")
         if p:
-            self.path.setText(p if p.lower().endswith(".mp4") else p + ".mp4")
+            self.path.setText(p if p.lower().endswith("." + ext) else p + "." + ext)
 
     def apply(self):
         p = self.project
         p.preset = self.preset.currentData(); p.fps = int(self.fps.currentText())
-        p.encoder = self.enc.currentData() or "libx264"; p.quality = self.qual.currentData(); p.loudness = self.loud.isChecked()
+        p.container = self.cont.currentData(); p.vcodec = self.codec.currentData() or p.vcodec
+        p.use_gpu = self.gpu.isChecked(); p.quality = self.qual.currentData(); p.target_mb = self.size.currentData()
+        p.gif_width = self.gif_w.currentData(); p.gif_fps = self.gif_fps.currentData(); p.loudness = self.loud.isChecked()
 
     def _start(self):
         self.apply()
@@ -96,9 +158,15 @@ class ExportDialog(QDialog):
             if QMessageBox.question(self, "Killcam", f"This edit is {fmt_short(self.project.total_length())} — Shorts/TikTok/"
                                     f"Reels usually cap at {int(pre.max_seconds)} s. Export anyway?") != QMessageBox.Yes:
                 return
+        if self.project.container == "gif" and self.project.total_length() > 30:
+            if QMessageBox.question(self, "Killcam", "GIFs longer than 30 s get very large. Export anyway?") != QMessageBox.Yes:
+                return
         out = self.path.text().strip()
         if not out:
             return
+        ext = "." + engine.output_ext(self.project)
+        if not out.lower().endswith(ext):
+            out = os.path.splitext(out)[0] + ext; self.path.setText(out)
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
         snap = copy.deepcopy(self.project)
         each = self.each.isChecked()
@@ -126,7 +194,8 @@ class ExportDialog(QDialog):
     def _done(self, outs):
         self.worker = None
         self.bar.setValue(1000); self.go.setEnabled(True); self.close_btn.setText("Close")
-        self.status.setText(f"✓ Done — {len(outs)} files exported" if len(outs) > 1 else f"✓ Done — {outs[0]}")
+        size = sum(os.path.getsize(o) for o in outs if os.path.exists(o)) / 1e6
+        self.status.setText(f"✓ Done — {len(outs)} files, {size:.1f} MB" if len(outs) > 1 else f"✓ Done — {outs[0]}  ({size:.1f} MB)")
         self.reveal.setVisible(True)
         if self.parent():
             self.parent().toast("Export finished", "ok")

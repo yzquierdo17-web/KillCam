@@ -42,7 +42,13 @@ def transcribe(path: str, model_size: str = "base", language: Optional[str] = No
     if on_progress:
         on_progress(0.08, "Extracting audio…")
     # isolate the voice band a little: mic chatter sits over gunfire
-    r = engine._run([engine.FFMPEG, "-v", "error", "-i", path, "-vn", "-ac", "1", "-ar", "16000",
+    mic = None
+    try:
+        mic = engine.probe(path).track("Mic")                    # Killcam recordings: transcribe the mic only
+    except Exception:
+        pass
+    m = ["-map", f"0:a:{mic}"] if mic is not None else []
+    r = engine._run([engine.FFMPEG, "-v", "error", "-i", path, *m, "-vn", "-ac", "1", "-ar", "16000",
                      "-af", "highpass=f=100,lowpass=f=7000,dynaudnorm=f=150:g=15", "-f", "s16le", "-"])
     audio = np.frombuffer(r.stdout, dtype=np.int16).astype(np.float32) / 32768.0
     segments, _ = model.transcribe(audio, language=language, word_timestamps=True, vad_filter=True,

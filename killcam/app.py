@@ -9,7 +9,8 @@ import sys
 
 from PySide6.QtCore import Qt, QSize, QTimer, QUrl
 from PySide6.QtGui import QAction, QKeySequence, QIcon, QShortcut, QDesktopServices
-from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFileDialog,
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFileDialog, QPushButton,
+                               QSystemTrayIcon, QMenu,
                                QComboBox, QDoubleSpinBox, QMessageBox, QSplitter, QStackedWidget, QToolButton,
                                QButtonGroup)
 
@@ -19,22 +20,28 @@ from .dialogs import ExportDialog, SettingsDialog, StartDialog
 from .engine import Clip, Project, TextStyle, PRESETS
 from .inspector import Inspector
 from .monitor import Monitor
-from .panels import MediaPanel, HighlightsPanel, AIPanel, CaptionsPanel, AudioPanel, OverlaysPanel
+from .panels import MediaPanel, HighlightsPanel, AIPanel, CaptionsPanel, AudioPanel, OverlaysPanel, RecordPanel
+from .hotkeys import GlobalHotkeys
+from .widgets import Worker
 from .theme import STYLE, ACCENT, MUTED, fmt_short
 from .timeline import Timeline
 from .widgets import ToastHost, icon_button, text_button, muted
 
 APP = "Killcam"
-VERSION = "3.0"
-VIDEO_EXT = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".ts", ".m4v")
-VIDEO_FILTER = "Videos (*.mp4 *.mkv *.mov *.avi *.webm *.flv *.ts *.m4v);;All files (*)"
+try:
+    from ._version import VERSION
+except Exception:
+    VERSION = "3.1-dev"
+VIDEO_EXT = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".ts", ".m4v", ".wmv", ".m2ts", ".mts", ".3gp",
+             ".mpg", ".mpeg", ".vob", ".mxf", ".gif", ".hevc", ".264")
+VIDEO_FILTER = "Videos (" + " ".join("*" + e for e in VIDEO_EXT) + ");;All files (*)"
 AUTOSAVE = os.path.join(engine.app_data_dir(), "autosave.killcam")
 SETTINGS = os.path.join(engine.app_data_dir(), "settings.json")
 TRANSITIONS = {"None": "None", "Fade": "fade", "Dip to black": "fadeblack", "Flash": "fadewhite",
                "Dissolve": "dissolve", "Slide left": "slideleft", "Slide up": "slideup", "Wipe": "wipeleft",
                "Smooth wipe": "smoothleft", "Circle open": "circleopen", "Radial": "radial", "Pixelize": "pixelize",
                "Zoom in": "zoomin", "Squeeze": "squeezeh"}
-RAIL = [("media", "media", "Media"), ("highlights", "bolt", "Highlights"), ("ai", "sparkles", "AI"),
+RAIL = [("record", "record", "Record"), ("media", "media", "Media"), ("highlights", "bolt", "Highlights"), ("ai", "sparkles", "AI"),
         ("captions", "captions", "Captions"), ("audio", "music", "Audio"), ("overlays", "layers", "Overlays")]
 
 
@@ -93,6 +100,13 @@ class MainWindow(QMainWindow, ToastHost):
         self.setAcceptDrops(True)
         self._autosave_timer = QTimer(self, interval=30000); self._autosave_timer.timeout.connect(self._autosave)
         self._autosave_timer.start()
+        self.hotkeys = GlobalHotkeys(self)
+        self.hotkeys.triggered.connect(self._hotkey)
+        self.hotkeys.failed.connect(lambda a, c: self.toast(f"Hotkey {c} is taken by another app — pick another in Record", "warn", 6000))
+        self._build_tray()
+        self._rec_timer = QTimer(self, interval=250); self._rec_timer.timeout.connect(self._rec_tick); self._rec_timer.start()
+        self.apply_rec_config(start=False)
+        QTimer.singleShot(4000, self._check_updates)
         self.refresh_all()
 
     # ======================================================== layout
@@ -130,12 +144,26 @@ class MainWindow(QMainWindow, ToastHost):
         self.fmt.currentIndexChanged.connect(self._project_settings)
         tl.addWidget(self.fmt)
         tl.addStretch()
+        self.rec_pill = QPushButton(" REC 00:00"); self.rec_pill.setIcon(icons.icon("record", "#FFFFFF"))
+        self.rec_pill.setStyleSheet("QPushButton{background:#E03131;border:none;border-radius:12px;padding:5px 12px;"
+                                    "font-weight:800;color:white;} QPushButton:hover{background:#F03E3E;}")
+        self.rec_pill.setToolTip("Recording — click to stop"); self.rec_pill.clicked.connect(self.toggle_recording)
+        self.rec_pill.hide(); tl.addWidget(self.rec_pill)
+        self.replay_pill = QPushButton(" REPLAY"); self.replay_pill.setIcon(icons.icon("replay", "#51CF66"))
+        self.replay_pill.setStyleSheet("QPushButton{background:rgba(81,207,102,0.14);border:1px solid #2B8A3E;"
+                                       "border-radius:12px;padding:5px 12px;font-weight:700;color:#8CE99A;}")
+        self.replay_pill.setToolTip("Instant Replay is armed — click to save the last moments")
+        self.replay_pill.clicked.connect(self.save_replay); self.replay_pill.hide(); tl.addWidget(self.replay_pill)
+        self.update_btn = text_button("Update available", "download", self._open_update)
+        self.update_btn.setStyleSheet("color:#8CE99A;"); self.update_btn.hide(); tl.addWidget(self.update_btn)
         tl.addWidget(text_button("Save", "save", lambda: self.save_project()))
         tl.addWidget(text_button("Export", "export", self.export, "accent"))
         ml.addWidget(top)
 
         self.panel_stack = QStackedWidget()
-        self.panels = {"media": MediaPanel(self), "highlights": HighlightsPanel(self), "ai": AIPanel(self),
+        self.recorder = None
+        self._rec_busy = False
+        self.panels = {"record": RecordPanel(self), "media": MediaPanel(self), "highlights": HighlightsPanel(self), "ai": AIPanel(self),
                        "captions": CaptionsPanel(self), "audio": AudioPanel(self), "overlays": OverlaysPanel(self)}
         for k, _, _ in RAIL:
             self.panel_stack.addWidget(self.panels[k])
@@ -190,6 +218,7 @@ class MainWindow(QMainWindow, ToastHost):
         c.overlaySelected.connect(lambda j: (self.show_panel("overlays"), self.panels["overlays"].select(j)))
         c.edited.connect(lambda lab: (self.commit(lab), self.refresh_all()))
         c.clipActivated.connect(self._open_clip_source)
+        c.contextRequested.connect(self._clip_menu)
 
         vsplit = QSplitter(Qt.Vertical)
         vsplit.addWidget(topsplit); vsplit.addWidget(tlw); vsplit.setSizes([600, 340]); vsplit.setChildrenCollapsible(False)
@@ -227,6 +256,11 @@ class MainWindow(QMainWindow, ToastHost):
         for k, (key, _, lab) in enumerate(RAIL):
             add(v, f"{lab} panel", f"Alt+{k + 1}", lambda _=False, key=key: self.show_panel(key))
         a = self.menuBar().addMenu("&AI")
+        r = self.menuBar().addMenu("&Record")
+        add(r, "Start / stop recording", "Ctrl+Shift+R", self.toggle_recording, "record")
+        add(r, "Instant Replay on / off", None, lambda: self.set_replay(not self._replay_on()), "replay")
+        add(r, "Save replay", "Ctrl+Alt+S", self.save_replay, "download")
+        add(r, "Open recordings folder", None, lambda: self.reveal(self.panels["record"].cfg.out_folder()), "folder")
         add(a, "Auto Edit…", "Ctrl+Shift+A", lambda: self.show_panel("ai"), "sparkles")
         add(a, "Ask Claude…", "Ctrl+L", lambda: (self.show_panel("ai"), self.panels["ai"].tabs.setCurrentIndex(1),
                                                   self.panels["ai"].input.setFocus()), "chat")
@@ -348,6 +382,169 @@ class MainWindow(QMainWindow, ToastHost):
         if 0 <= idx < len(self.project.clips) and self.monitor.mode == "program":
             tt = self.monitor.offsets()[idx] + min(t, self.project.clips[idx].length - 0.01)
             self.monitor.seek_program(tt); self.timeline.canvas.set_playhead(tt)
+
+    # ======================================================== recording
+    def _build_tray(self):
+        self.tray = QSystemTrayIcon(QIcon(resource("killcam.ico")), self)
+        m = QMenu()
+        m.addAction(icons.icon("eye"), "Show Killcam", lambda: (self.showNormal(), self.raise_(), self.activateWindow()))
+        self.tray_rec = m.addAction(icons.icon("record"), "Start recording", self.toggle_recording)
+        self.tray_replay = m.addAction(icons.icon("replay"), "Instant Replay: off", lambda: self.set_replay(not self._replay_on()))
+        m.addAction(icons.icon("download"), "Save replay", self.save_replay)
+        m.addSeparator(); m.addAction("Quit", self.close)
+        self.tray.setContextMenu(m); self.tray.setToolTip("Killcam")
+        self.tray.activated.connect(lambda r: r == QSystemTrayIcon.Trigger and (self.showNormal(), self.activateWindow()))
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray.show()
+
+    def _get_recorder(self):
+        if self.recorder is None:
+            from .recorder import Recorder
+            self.recorder = Recorder(self.panels["record"].cfg, log=lambda m: None)
+        return self.recorder
+
+    def apply_rec_config(self, start=True):
+        cfg = self.panels["record"].cfg
+        self.hotkeys.set_bindings({"record": cfg.hotkey_record, "replay": cfg.hotkey_replay})
+        if self.recorder:
+            self.recorder.cfg = cfg
+        if start and self._replay_on() and not self._rec_busy:      # restart replay with new settings
+            self.set_replay(False); QTimer.singleShot(600, lambda: self.set_replay(True))
+
+    def _replay_on(self):
+        return bool(self.recorder and self.recorder.replay_active())
+
+    def _hotkey(self, action):
+        if action == "record":
+            self.toggle_recording()
+        elif action == "replay":
+            if self._replay_on():
+                self.save_replay()
+            else:
+                self.toast("Instant Replay is off — turn it on in Record", "warn")
+
+    def _run_rec(self, fn, done=None, busy_text=""):
+        if self._rec_busy:
+            self.toast("Hang on — still finishing the last capture", "info", 1500); return
+        self._rec_busy = True
+        w = Worker(lambda wk: fn())
+        w.done.connect(lambda r: (setattr(self, "_rec_busy", False), done and done(r)))
+        w.failed.connect(lambda e: (setattr(self, "_rec_busy", False), self.toast(e[:300], "error", 8000), self._beep(False)))
+        self.workers.append(w); w.start()
+        if busy_text:
+            self.toast(busy_text, "info", 1500)
+
+    def _beep(self, ok=True):
+        if engine.IS_WIN:
+            try:
+                import winsound
+                winsound.MessageBeep(winsound.MB_OK if ok else winsound.MB_ICONHAND)
+            except Exception:
+                pass
+
+    def toggle_recording(self):
+        rec = self._get_recorder()
+        if rec.recording():
+            self._run_rec(rec.stop_recording, self._capture_saved, "Saving recording…")
+        else:
+            self._run_rec(rec.start_recording, lambda _: (self._beep(), self.toast(
+                f"Recording — press {rec.cfg.hotkey_record} to stop", "error", 2500)))
+
+    def set_replay(self, on: bool):
+        rec = self._get_recorder()
+        if on and not rec.replay_active():
+            self._run_rec(rec.replay_on, lambda _: self.toast(
+                f"Instant Replay armed — press {rec.cfg.hotkey_replay} to save the last {rec.cfg.replay_seconds}s", "ok", 4000))
+        elif not on and rec.replay_active():
+            rec.replay_off(); self.toast("Instant Replay off", "info", 1500)
+
+    def save_replay(self):
+        rec = self._get_recorder()
+        if not rec.replay_active():
+            self.toast("Instant Replay is off", "warn"); return
+        self._run_rec(rec.save_replay, self._capture_saved)
+
+    def _capture_saved(self, path):
+        self._beep()
+        self.add_media(path, open_it=False)
+        name = os.path.basename(path)
+        self.toast(f"Saved {name} — added to Media", "ok", 4500)
+        if self.tray.isVisible() and not self.isActiveWindow():
+            self.tray.showMessage("Killcam", f"Saved {name}", QSystemTrayIcon.Information, 2500)
+        self.panels["record"].refresh_recent()
+        cfg = self.panels["record"].cfg
+        if cfg.auto_highlights and name.startswith("Recording") and engine.probe(path).duration > 40:
+            self.panels["highlights"].scan(path)
+
+    def _rec_tick(self):
+        if not self.recorder:
+            return
+        st = self.recorder.status()
+        self.panels["record"].show_status(st)
+        e = st["elapsed"]
+        self.rec_pill.setVisible(st["recording"])
+        self.rec_pill.setText(f" REC {int(e // 60):02d}:{int(e % 60):02d}" if e < 3600 else f" REC {int(e // 3600)}:{int(e % 3600 // 60):02d}:{int(e % 60):02d}")
+        self.replay_pill.setVisible(st["replay"])
+        self.tray_rec.setText("Stop recording" if st["recording"] else "Start recording")
+        self.tray_replay.setText(f"Instant Replay: {'on' if st['replay'] else 'off'}")
+        self.tray.setToolTip("Killcam — " + ("recording" if st["recording"] else "replay armed" if st["replay"] else "idle"))
+
+    # ======================================================== updates
+    def _check_updates(self):
+        if "dev" in VERSION:
+            return
+        def job(w):
+            import urllib.request
+            req = urllib.request.Request("https://api.github.com/repos/yzquierdo17-web/KillCam/releases?per_page=1",
+                                         headers={"User-Agent": "Killcam"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                rel = json.loads(r.read())[0]
+            return rel.get("name", ""), rel.get("html_url", "")
+        w = Worker(job)
+        w.done.connect(self._update_result); self.workers.append(w); w.start()
+
+    def _update_result(self, r):
+        name, url = r
+        def ver(t):
+            import re
+            m = re.search(r"(\d+)\.(\d+)\.(\d+)", t)
+            return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+        if ver(name) > ver(VERSION):
+            self._update_url = url
+            self.update_btn.setText(f"Update: {name.replace('Killcam ', 'v')}"); self.update_btn.show()
+
+    def _open_update(self):
+        QDesktopServices.openUrl(QUrl(getattr(self, "_update_url", "https://github.com/yzquierdo17-web/KillCam/releases")))
+
+    # ======================================================== clip context menu
+    def _clip_menu(self, i, gpos):
+        if not (0 <= i < len(self.project.clips)):
+            return
+        self.timeline.canvas.sel = i; self._select(i); self.timeline.canvas.update()
+        c = self.project.clips[i]
+        m = QMenu(self)
+        m.addAction(icons.icon("scissors"), "Split at playhead\tS", self.split_at_playhead)
+        m.addAction(icons.icon("copy"), "Duplicate\tCtrl+D", self.duplicate_clip)
+        m.addAction(icons.icon("trash"), "Delete\tDel", self.delete_clip)
+        m.addSeparator()
+        m.addAction(icons.icon("zoom_in"), "Punch-in at playhead", lambda: (self.inspector.preset_punch(), self.refresh_view()))
+        m.addAction(icons.icon("slowmo"), "Slow-mo at playhead\tR", self.ramp_at_playhead)
+        sp = m.addMenu(icons.icon("fwd5"), "Speed")
+        for v in (0.25, 0.5, 0.75, 1.0, 1.5, 2.0):
+            sp.addAction(f"{v:g}×" + ("  ✓" if c.speed == v else ""), lambda v=v: self._set_clip(i, "Speed", speed=v))
+        col = m.addMenu(icons.icon("eye"), "Color grade")
+        for g in engine.COLOR_GRADES:
+            col.addAction(g + ("  ✓" if c.color == g else ""), lambda g=g: self._set_clip(i, "Color grade", color=g))
+        m.addAction(icons.icon("text"), "Add title…", lambda: (self.inspector.tabs.setCurrentIndex(3), self.inspector.text.setFocus()))
+        m.addAction(icons.icon("volume"), "Unmute" if c.mute else "Mute", lambda: self._set_clip(i, "Mute", mute=not c.mute))
+        m.addSeparator()
+        m.addAction(icons.icon("eye"), "Open in Source monitor", lambda: self._open_clip_source(i))
+        m.exec(gpos)
+
+    def _set_clip(self, i, label, **kw):
+        for k, v in kw.items():
+            setattr(self.project.clips[i], k, v)
+        self.commit(label); self.refresh_all()
 
     # ======================================================== media
     def import_videos(self):
@@ -617,8 +814,20 @@ class MainWindow(QMainWindow, ToastHost):
             pass
 
     def closeEvent(self, e):
+        if self.recorder and self.recorder.recording():
+            if QMessageBox.question(self, APP, "A recording is in progress. Stop and save it, then quit?") != QMessageBox.Yes:
+                e.ignore(); return
+            try:
+                path = self.recorder.stop_recording()
+                self.toast(f"Saved {os.path.basename(path)}", "ok")
+            except Exception as ex:
+                QMessageBox.warning(self, APP, f"Couldn't save the recording: {ex}")
         if not self._confirm_discard():
             e.ignore(); return
+        if self.recorder:
+            self.recorder.shutdown()
+        self.hotkeys.stop()
+        self.tray.hide()
         self._save_settings()
         try:
             os.remove(AUTOSAVE)
@@ -703,15 +912,50 @@ def selftest() -> int:
     return 0 if ok else 1
 
 
+def selftest_record() -> int:
+    """CI: really capture the screen (and audio if a device exists) on Windows."""
+    import time as _t
+    from .recorder import Recorder, RecConfig
+    import tempfile
+    out_dir = tempfile.mkdtemp()
+    cfg = RecConfig(fps=30, folder=out_dir, replay_seconds=8, mic=True, encoder="auto")
+    logs = []
+    rec = Recorder(cfg, log=logs.append)
+    lines = [f"backend={rec.backend}"]
+    ok = True
+    try:
+        rec.start_recording(); _t.sleep(5); p1 = rec.stop_recording()
+        i1 = engine.probe(p1)
+        lines.append(f"recording={os.path.basename(p1)} dur={i1.duration:.2f} {i1.width}x{i1.height} tracks={i1.audio_tracks}")
+        ok &= i1.duration > 3
+        rec.replay_on(); _t.sleep(11); p2 = rec.save_replay()
+        i2 = engine.probe(p2)
+        lines.append(f"replay={os.path.basename(p2)} dur={i2.duration:.2f} tracks={i2.audio_tracks}")
+        ok &= 7.5 <= i2.duration <= 11
+    except Exception as ex:
+        lines.append(f"ERROR {ex}"); ok = False
+    finally:
+        st = rec.status(); rec.shutdown()
+    lines += [f"backend_final={rec.backend} encoder={st.get('encoder')} audio_errors={st.get('audio_errors')}", *logs,
+              "RECORD SELFTEST " + ("PASS" if ok else "FAIL")]
+    msg = "\n".join(lines) + "\n"
+    log = os.environ.get("KILLCAM_SELFTEST_LOG")
+    if log:
+        with open(log, "w", encoding="utf-8") as f:
+            f.write(msg)
+    print(msg)
+    return 0 if ok else 1
+
+
 def resource(name: str) -> str:
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     return os.path.join(base, "packaging", name)
 
 
 def main():
-    if "--selftest" in sys.argv:
+    if "--selftest" in sys.argv or "--selftest-record" in sys.argv:
         try:
-            return selftest()
+            return selftest_record() if "--selftest-record" in sys.argv else selftest()
         except Exception:
             import traceback
             log = os.environ.get("KILLCAM_SELFTEST_LOG")

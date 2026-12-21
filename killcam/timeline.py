@@ -28,6 +28,7 @@ class TimelineCanvas(QWidget):
     editBegan = Signal()
     edited = Signal(str)
     clipActivated = Signal(int)
+    contextRequested = Signal(int, object)
     viewChanged = Signal()
 
     def __init__(self, project: Project, assets, parent=None):
@@ -370,7 +371,7 @@ class TimelineCanvas(QWidget):
     # ---------- interaction
     def mousePressEvent(self, e):
         x, y = e.position().x(), e.position().y()
-        if x < HEADER:
+        if x < HEADER or e.button() == Qt.RightButton:
             return
         if y < RULER or e.button() == Qt.MiddleButton:
             self._drag = {"mode": "scrub"}; self._scrub(x); return
@@ -467,6 +468,11 @@ class TimelineCanvas(QWidget):
                 self.sel = tgt; self.selected.emit(tgt)
                 self.edited.emit("Move clip")
         self.update()
+
+    def contextMenuEvent(self, e):
+        kind, i, _ = self.hit(e.pos().x(), e.pos().y())
+        if kind == "clip":
+            self.contextRequested.emit(i, e.globalPos())
 
     def mouseDoubleClickEvent(self, e):
         kind, i, _ = self.hit(e.position().x(), e.position().y())

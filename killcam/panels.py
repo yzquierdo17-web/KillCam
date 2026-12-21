@@ -719,3 +719,201 @@ class OverlaysPanel(Panel):
         if 0 <= j < len(self.p.overlays):
             self.p.overlays.pop(j)
             self.win.commit("Delete overlay"); self.refresh(); self.win.refresh_view()
+
+
+# ============================================================ Record
+class LevelBar(QProgressBar):
+    def __init__(self):
+        super().__init__(); self.setRange(0, 100); self.setTextVisible(False); self.setFixedHeight(6)
+
+    def set_level(self, v: float):
+        self.setValue(int(min(1.0, v) ** 0.5 * 100))
+
+
+class RecordPanel(Panel):
+    title, subtitle = "Record", "Capture gameplay with game audio, mic and Instant Replay."
+
+    def __init__(self, win):
+        super().__init__(win)
+        from . import recorder as R
+        self.R = R
+        self._loading = False
+        cfgd = win.settings.get("rec", {})
+        self.cfg = R.RecConfig(**{k: v for k, v in cfgd.items() if k in R.RecConfig.__dataclass_fields__})
+
+        # ---- live card
+        card = QWidget(); card.setObjectName("card"); cl = QVBoxLayout(card); cl.setContentsMargins(14, 14, 14, 14)
+        top = QHBoxLayout()
+        self.dot = QLabel(); self.dot.setPixmap(icons.pixmap("record", 22, "#5A5D6A")); top.addWidget(self.dot)
+        self.state = QLabel("Ready"); self.state.setObjectName("h2"); top.addWidget(self.state); top.addStretch()
+        self.timer_lbl = QLabel(""); self.timer_lbl.setStyleSheet("font-family:'Cascadia Mono',Consolas,monospace;"
+                                                                  "font-size:11pt;color:#FF6B6B;font-weight:700;")
+        top.addWidget(self.timer_lbl)
+        cl.addLayout(top)
+        self.rec_btn = text_button("Start recording", "record", win.toggle_recording, "accent")
+        self.rec_btn.setMinimumHeight(42); cl.addWidget(self.rec_btn)
+        rr = QHBoxLayout()
+        self.replay_chk = QCheckBox("Instant Replay"); self.replay_chk.toggled.connect(win.set_replay)
+        self.save_btn = text_button("Save replay", "replay", win.save_replay); self.save_btn.setEnabled(False)
+        rr.addWidget(self.replay_chk); rr.addStretch(); rr.addWidget(self.save_btn); cl.addLayout(rr)
+        self.keys_lbl = muted(""); self.keys_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred); cl.addWidget(self.keys_lbl)
+        m = QFormLayout(); m.setVerticalSpacing(6)
+        self.game_lvl, self.mic_lvl = LevelBar(), LevelBar()
+        m.addRow("Game", self.game_lvl); m.addRow("Mic", self.mic_lvl)
+        cl.addLayout(m)
+        self.health = muted("", False); cl.addWidget(self.health)
+        self.lay.addWidget(card)
+
+        # ---- settings
+        self.lay.addWidget(section("Video"))
+        f = QFormLayout(); f.setVerticalSpacing(8)
+        self.display = QComboBox(); self.display.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.display.setMinimumContentsLength(12)
+        from PySide6.QtGui import QGuiApplication
+        for k, sc in enumerate(QGuiApplication.screens()):
+            g = sc.geometry(); dpr = sc.devicePixelRatio()
+            self.display.addItem(f"Display {k + 1} · {int(g.width() * dpr)}×{int(g.height() * dpr)}"
+                                 f"{' (main)' if sc == QGuiApplication.primaryScreen() else ''}", k)
+        self.fps = Chips([("30", 30), ("60", 60), ("120", 120)], self.cfg.fps)
+        self.res = QComboBox()
+        for lab, v in [("Native (as displayed)", "Native"), ("1440p", "1440p"), ("1080p", "1080p"), ("720p", "720p")]:
+            self.res.addItem(lab, v)
+        self.qual = Chips([("High", 18), ("Balanced", 21), ("Small", 25)], self.cfg.quality)
+        self.enc = QComboBox(); self.enc.addItem("Automatic (GPU if available)", "auto")
+        self.enc.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon); self.enc.setMinimumContentsLength(12)
+        self.cursor = QCheckBox("Record mouse cursor")
+        f.addRow("Display", self.display); f.addRow("Frame rate", self.fps); f.addRow("Resolution", self.res)
+        f.addRow("Quality", self.qual); f.addRow("Encoder", self.enc); f.addRow("", self.cursor)
+        self.lay.addLayout(f)
+        self.lay.addWidget(section("Audio"))
+        g = QFormLayout(); g.setVerticalSpacing(8)
+        self.game = QCheckBox("Game & system sound"); self.mic = QCheckBox("Microphone")
+        self.mic.setToolTip("Recorded on its own track — captions use it for much better accuracy")
+        self.micg = SliderRow(0, 2, 0.05, 1.0, "{:.0%}")
+        self.sync = QDoubleSpinBox(); self.sync.setRange(-1, 1); self.sync.setSingleStep(0.02); self.sync.setSuffix(" s")
+        self.sync.setToolTip("Shift audio if it's early/late in your recordings (+ = later)")
+        g.addRow("", self.game); g.addRow("", self.mic); g.addRow("Mic volume", self.micg); g.addRow("A/V sync", self.sync)
+        self.lay.addLayout(g)
+        self.lay.addWidget(section("Instant Replay & hotkeys"))
+        h = QFormLayout(); h.setVerticalSpacing(8); h.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        self.rlen = Chips([("15s", 15), ("30s", 30), ("1m", 60), ("2m", 120), ("5m", 300)], self.cfg.replay_seconds)
+        self.hk_rec = QLineEdit(); self.hk_rep = QLineEdit()
+        for w in (self.hk_rec, self.hk_rep):
+            w.setPlaceholderText("e.g. F9 or Ctrl+Shift+R")
+        h.addRow("Replay length", self.rlen); h.addRow("Record hotkey", self.hk_rec); h.addRow("Save replay hotkey", self.hk_rep)
+        self.lay.addLayout(h)
+        self.lay.addWidget(section("Saving"))
+        k = QFormLayout(); k.setVerticalSpacing(8)
+        self.folder = QLabel(); self.folder.setWordWrap(True); self.folder.setObjectName("muted")
+        fr = QHBoxLayout(); fr.addWidget(self.folder, 1)
+        fr.addWidget(icon_button("folder", "Change folder", self._pick_folder, size=16))
+        fr.addWidget(icon_button("eye", "Open folder", lambda: win.reveal(self.cfg.out_folder()), size=16))
+        self.cont = Chips([("MP4", "mp4"), ("MKV", "mkv")], self.cfg.container)
+        self.cont.setToolTip("MKV survives a crash or power cut mid-recording")
+        self.autohl = QCheckBox("Auto-find highlights")
+        self.autohl.setToolTip("Scan full recordings for highlights as soon as they're saved")
+        k.addRow("Folder", fr); k.addRow("Format", self.cont); k.addRow("", self.autohl)
+        self.lay.addLayout(k)
+        self.lay.addWidget(section("Recent captures"))
+        self.recent = QListWidget(); self.recent.setMinimumHeight(140)
+        self.recent.itemDoubleClicked.connect(lambda it: (win.add_media(it.data(Qt.UserRole)), win.open_in_source(it.data(Qt.UserRole))))
+        self.lay.addWidget(self.recent)
+        self.note = muted(""); self.lay.addWidget(self.note)
+
+        for w in (self.fps, self.qual, self.rlen, self.cont):
+            w.changed.connect(self._apply)
+        self.res.currentIndexChanged.connect(self._apply)
+        for w in (self.cursor, self.game, self.mic, self.autohl):
+            w.toggled.connect(self._apply)
+        self.display.currentIndexChanged.connect(self._apply); self.enc.currentIndexChanged.connect(self._apply)
+        self.micg.valueChanged.connect(self._apply); self.sync.valueChanged.connect(self._apply)
+        self.hk_rec.editingFinished.connect(self._apply); self.hk_rep.editingFinished.connect(self._apply)
+        self._load_cfg()
+        w = Worker(lambda wk: [e for e in engine.detect_encoders() if e.startswith("h264")])
+        w.done.connect(self._encs); win.workers.append(w); w.start()
+
+    def _encs(self, encs):
+        cur = self.cfg.encoder
+        self.enc.blockSignals(True)
+        for e in encs:
+            self.enc.addItem(engine.ENCODERS.get(e, e), e)
+        self.enc.setCurrentIndex(max(0, self.enc.findData(cur)))
+        self.enc.blockSignals(False)
+
+    def _load_cfg(self):
+        c = self.cfg
+        self._loading = True
+        self.display.setCurrentIndex(max(0, self.display.findData(c.monitor)))
+        self.fps.set_value(c.fps); self.res.setCurrentIndex(max(0, self.res.findData(c.resolution))); self.qual.set_value(c.quality)
+        self.cursor.setChecked(c.cursor); self.game.setChecked(c.game_audio); self.mic.setChecked(c.mic)
+        self.micg.setValue(c.mic_gain); self.sync.setValue(c.sync_offset); self.rlen.set_value(c.replay_seconds)
+        self.hk_rec.setText(c.hotkey_record); self.hk_rep.setText(c.hotkey_replay)
+        self.folder.setText(c.out_folder()); self.cont.set_value(c.container); self.autohl.setChecked(c.auto_highlights)
+        self._loading = False
+        self.keys_lbl.setText(f"Hotkeys work in-game:  {c.hotkey_record} record  ·  {c.hotkey_replay} save replay")
+        self.refresh_recent()
+
+    def _apply(self, *_):
+        if self._loading:
+            return
+        from . import hotkeys
+        c = self.cfg
+        c.monitor = self.display.currentData() or 0; c.fps = self.fps.value() or 60
+        c.resolution = self.res.currentData() or "Native"; c.quality = self.qual.value() or 21
+        c.encoder = self.enc.currentData() or "auto"; c.cursor = self.cursor.isChecked()
+        c.game_audio, c.mic = self.game.isChecked(), self.mic.isChecked()
+        c.mic_gain, c.sync_offset = self.micg.value(), self.sync.value()
+        c.replay_seconds = self.rlen.value() or 60; c.container = self.cont.value() or "mp4"
+        c.auto_highlights = self.autohl.isChecked()
+        for le, attr in ((self.hk_rec, "hotkey_record"), (self.hk_rep, "hotkey_replay")):
+            t = le.text().strip()
+            if t and hotkeys.parse(t) is None:
+                self.win.toast(f"“{t}” isn't a valid hotkey", "warn"); le.setText(getattr(c, attr))
+            else:
+                setattr(c, attr, t)
+        self.win.settings["rec"] = asdict_safe(c); self.win._save_settings()
+        self.win.apply_rec_config()
+        self.keys_lbl.setText(f"Hotkeys work in-game:  {c.hotkey_record} record  ·  {c.hotkey_replay} save replay")
+
+    def _pick_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "Save recordings to", self.cfg.out_folder())
+        if d:
+            self.cfg.folder = d; self.folder.setText(d); self._apply(); self.refresh_recent()
+
+    def refresh_recent(self):
+        self.recent.clear()
+        try:
+            folder = self.cfg.out_folder()
+            files = sorted((os.path.join(folder, f) for f in os.listdir(folder)
+                            if f.lower().endswith((".mp4", ".mkv"))), key=os.path.getmtime, reverse=True)[:12]
+        except OSError:
+            files = []
+        for p in files:
+            it = QListWidgetItem(icons.icon("replay" if os.path.basename(p).startswith("Replay") else "record"),
+                                 f"{os.path.basename(p)}   ·   {os.path.getsize(p) / 1e6:.0f} MB")
+            it.setData(Qt.UserRole, p); self.recent.addItem(it)
+
+    def show_status(self, st: dict):
+        rec, rep = st["recording"], st["replay"]
+        col = ACCENT if rec else ("#51CF66" if rep else "#5A5D6A")
+        self.dot.setPixmap(icons.pixmap("record", 22, col))
+        self.state.setText("Recording" if rec else ("Instant Replay armed" if rep else "Ready"))
+        e = st["elapsed"]
+        self.timer_lbl.setText(f"{int(e // 3600):02d}:{int(e % 3600 // 60):02d}:{int(e % 60):02d}" if rec else "")
+        self.rec_btn.setText("Stop recording" if rec else "Start recording")
+        self.rec_btn.setIcon(icons.icon("stop" if rec else "record", "#FFFFFF"))
+        self.save_btn.setEnabled(rep)
+        self.replay_chk.blockSignals(True); self.replay_chk.setChecked(rep); self.replay_chk.blockSignals(False)
+        lv = st.get("levels", {})
+        self.game_lvl.set_level(lv.get("Game", 0)); self.mic_lvl.set_level(lv.get("Mic", 0))
+        if rec or rep:
+            self.health.setText(f"{st['fps']:.0f} fps · {st['drops']} dropped · {engine.ENCODERS.get(st['encoder'], st['encoder'])}")
+        else:
+            self.health.setText("")
+        errs = st.get("audio_errors") or {}
+        self.note.setText(" ".join(f"⚠ {k} audio: {v[:120]}" for k, v in errs.items()))
+
+
+def asdict_safe(c):
+    from dataclasses import asdict
+    return asdict(c)

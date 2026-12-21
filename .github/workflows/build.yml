@@ -46,8 +46,9 @@ jobs:
         shell: pwsh
         run: |
           if ("${{ github.ref_type }}" -eq "tag") { $v = "${{ github.ref_name }}".TrimStart("v") }
-          else { $v = "3.0.${{ github.run_number }}" }
+          else { $v = "3.1.${{ github.run_number }}" }
           "version=$v" >> $env:GITHUB_OUTPUT
+          "VERSION = `"$v`"" | Set-Content -Encoding utf8 killcam\_version.py
 
       - name: Build Killcam.exe (PyInstaller)
         run: >
@@ -64,6 +65,7 @@ jobs:
           --collect-submodules av --collect-binaries av
           --collect-submodules anthropic --collect-data anthropic
           --hidden-import PySide6.QtSvg
+          --hidden-import pyaudiowpatch --collect-binaries pyaudiowpatch
           run_killcam.py
 
       - name: Make a speech sample (Windows TTS) for the captions test
@@ -86,6 +88,15 @@ jobs:
           if (-not $p.WaitForExit(600000)) { Stop-Process -Id $p.Id -Force; if (Test-Path selftest.txt) { Get-Content selftest.txt }; throw "Self-test timed out" }
           if (Test-Path selftest.txt) { Get-Content selftest.txt }
           if ($p.ExitCode -ne 0) { throw "Self-test failed (exit $($p.ExitCode))" }
+
+      - name: Self-test screen recording + Instant Replay on a real Windows desktop
+        shell: pwsh
+        run: |
+          $env:KILLCAM_SELFTEST_LOG = "$PWD\rectest.txt"
+          $p = Start-Process dist\Killcam\Killcam.exe -ArgumentList "--selftest-record" -PassThru
+          if (-not $p.WaitForExit(240000)) { Stop-Process -Id $p.Id -Force; if (Test-Path rectest.txt) { Get-Content rectest.txt }; throw "Record self-test timed out" }
+          if (Test-Path rectest.txt) { Get-Content rectest.txt }
+          if ($p.ExitCode -ne 0) { throw "Record self-test failed (exit $($p.ExitCode))" }
 
       - name: Build installer (Inno Setup)
         shell: pwsh
@@ -114,7 +125,7 @@ jobs:
           name: Killcam ${{ steps.ver.outputs.version }}
           prerelease: ${{ github.ref_type != 'tag' }}
           body: |
-            **New in 3.0:** AI Director (offline Auto Edit + Claude assistant), auto captions, beat sync, overlays/PiP, keyframed zoom, speed ramps, redesigned interface.
+            **New in 3.1:** gameplay recorder with Instant Replay (in-game hotkeys, game + mic tracks, GPU encoding), tray icon, more export formats (MOV, MKV, WebM, GIF · H.264/H.265/AV1/VP9/ProRes · Discord size targets · 4:5, 21:9, 1440p vertical), clip right-click menu, update notifications.
 
             **Install:** download `KillcamSetup-${{ steps.ver.outputs.version }}.exe` and run it.
             **No install:** download the portable zip, unzip it and run `Killcam.exe`.

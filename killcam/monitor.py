@@ -420,8 +420,9 @@ class Monitor(QWidget):
 
     def refresh_program(self):
         pre = PRESETS[self.project.preset]
-        self.view.configure(canvas_aspect=pre.width / pre.height, fit=pre.fit)
-        self.title.setText(f"{pre.label}  ·  {self.project.fps} fps")
+        W, H = engine.preset_size(self.project)
+        self.view.configure(canvas_aspect=W / H, fit=pre.fit)
+        self.title.setText(f"{pre.label}  ·  {W}×{H}  ·  {self.project.fps} fps")
         self.dur_lbl.setText(" / " + fmt_tc(self.seq_length(), self.project.fps))
         if self.mode == "program":
             self._apply_clip_look(self.cur)
