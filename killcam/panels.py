@@ -810,7 +810,11 @@ class RecordPanel(Panel):
         gc = QWidget(); gc.setObjectName("card"); gl = QVBoxLayout(gc); gl.setContentsMargins(12, 10, 12, 10)
         self.detected = QLabel("No game running"); self.detected.setObjectName("h2"); self.detected.setWordWrap(True)
         self.detected_sub = muted(""); gl.addWidget(self.detected); gl.addWidget(self.detected_sub)
-        self.mode = Chips([("Follow the game", "game"), ("Whole display", "display")], self.cfg.capture_mode)
+        self.mode = Chips([("Follow the game", "game"), ("Game window only (beta)", "window"),
+                           ("Whole display", "display")], self.cfg.capture_mode)
+        self.mode.setToolTip("Follow the game: records the game's screen at full frame rate (recommended).\n"
+                             "Game window only: hides windows on top of the game, but some games stall with it — "
+                             "Killcam switches back automatically if that happens.")
         gl.addWidget(self.mode)
         self.auto_rec = QCheckBox("Auto-record full game sessions")
         self.auto_rec.setToolTip("Starts when a game launches, stops when you quit it")
@@ -1065,7 +1069,9 @@ class RecordPanel(Panel):
         self.game_lvl.set_level(lv.get("Game", 0)); self.mic_lvl.set_level(lv.get("Mic", 0))
         self.voice_lvl.set_level(lv.get("Voice chat", 0))
         if rec or rep:
-            self.health.setText(f"{st['fps']:.0f} fps · {st['drops']} dropped · {' · '.join([engine.ENCODERS.get(st['encoder'].split(' · ')[0], st['encoder'].split(' · ')[0])] + st['encoder'].split(' · ')[1:])}")
+            real = st.get("real_fps", 0) or st["fps"]
+            warn = "⚠ capture frozen — switching to screen capture · " if st.get("stalled") else ""
+            self.health.setText(f"{warn}{real:.0f} fps captured · {st['drops']} dropped · {' · '.join([engine.ENCODERS.get(st['encoder'].split(' · ')[0], st['encoder'].split(' · ')[0])] + st['encoder'].split(' · ')[1:])}")
         else:
             self.health.setText("")
         if not (rec or rep):

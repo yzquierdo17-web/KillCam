@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import csv
 import glob
+import collections
 import functools
 import math
 import os
@@ -305,6 +306,10 @@ class VideoCapture:
         self.t_v0: Optional[float] = None          # wall time of video t=0
         self.fps = 0.0
         self.drops = 0
+        self.dups = 0
+        self.frame = 0
+        self._hist = collections.deque(maxlen=40)       # (time, frame, dup) for the real capture rate
+        self.real_fps = 0.0
         self.out_time = 0.0
         self.err: list[str] = []
         self.encoder = ""
@@ -416,6 +421,16 @@ class VideoCapture:
                     self.fps = float(v)
                 elif k == "drop_frames":
                     self.drops = int(v)
+                elif k == "frame":
+                    self.frame = int(v)
+                elif k == "dup_frames":
+                    self.dups = int(v)
+                elif k == "progress":
+                    now = time.perf_counter()
+                    self._hist.append((now, self.frame, self.dups))
+                    old = next((h for h in self._hist if now - h[0] <= 3.2), None)
+                    if old and now - old[0] > 1.0:
+                        self.real_fps = max(0.0, ((self.frame - old[1]) - (self.dups - old[2])) / (now - old[0]))
             except ValueError:
                 pass
 
@@ -584,9 +599,39 @@ class Recorder:
             self._watch = threading.Thread(target=self._watchdog, daemon=True); self._watch.start()
 
     def _watchdog(self):
+        n = 0
         while not self._stop_watch.wait(0.1):
             for tr in list(self.tracks.values()):
                 tr.fill_silence()
+            n += 1
+            if n % 10 == 0:
+                try:
+                    self._stall_guard()
+                except Exception as e:
+                    self.log(f"stall guard: {e}")
+
+    def _stall_guard(self):
+        """Window capture can stop delivering frames (game recreated its window, fullscreen switch…).
+        Detect it and fall back to screen capture so recordings never freeze."""
+        for cap in (self.rec, self.replay):
+            if cap is None or not cap.running() or cap.backend != "gfxcapture":
+                continue
+            started = cap._hist[0][0] if cap._hist else time.perf_counter()
+            if time.perf_counter() - started < 6:
+                continue
+            if cap.real_fps < max(2.0, cap.cfg.fps * 0.08):
+                cap.stalled_since = getattr(cap, "stalled_since", 0) or time.perf_counter()
+            else:
+                cap.stalled_since = 0
+        rep = self.replay
+        if (rep is not None and not self.recording() and rep.backend == "gfxcapture"
+                and getattr(rep, "stalled_since", 0) and time.perf_counter() - rep.stalled_since > 4):
+            self.log("Game window capture stalled — switching Instant Replay to screen capture")
+            self.gfx_ok = False
+            game = self.replay_game
+            threading.Thread(target=lambda: (self.replay_off(), self.replay_on(game)), daemon=True).start()
+        if self.rec is not None and self.rec.backend == "gfxcapture" and getattr(self.rec, "stalled_since", 0):
+            self.gfx_ok = False                       # next capture uses screen capture
 
     def _stop_track(self, k):
         src = self.sources.pop(k, None)
@@ -633,7 +678,8 @@ class Recorder:
         """Start a capture. Order: game window capture (zero-copy, then CPU convert) -> screen capture
         (zero-copy, then CPU convert) -> GDI. Each failure is remembered for the session."""
         attempts = []
-        if hwnd and self.gfx_ok and self.backend == "ddagrab" and has_filter("gfxcapture"):
+        if hwnd and self.cfg.capture_mode == "window" and self.gfx_ok and self.backend == "ddagrab" \
+                and has_filter("gfxcapture"):
             if self.gpu_ok_gfx:
                 attempts.append(("gfxcapture", True))
             attempts.append(("gfxcapture", False))
@@ -673,7 +719,7 @@ class Recorder:
 
     def _target(self, game):
         """(monitor, crop, hwnd, window size) for a capture: follow the game in game mode, else the display."""
-        if game is not None and self.cfg.capture_mode == "game":
+        if game is not None and self.cfg.capture_mode in ("game", "window"):
             from .games import crop_for
             return game.monitor, crop_for(game), getattr(game, "hwnd", 0), (game.rect[2], game.rect[3])
         return self.cfg.monitor, None, 0, None
@@ -846,6 +892,8 @@ class Recorder:
                 "game": g.name if (g := (self.rec_game if self.recording() else
                                          self.replay_game if self.replay_active() else None)) else "",
                 "fps": cap.fps if cap else 0.0, "drops": cap.drops if cap else 0,
+                "real_fps": cap.real_fps if cap else 0.0,
+                "stalled": bool(cap and cap.backend == "gfxcapture" and getattr(cap, "stalled_since", 0)),
                 "encoder": (cap.encoder + (" · zero-copy" if cap.zero_copy else "")
                             + (" · game window" if cap.backend == "gfxcapture" else "")) if cap else "", "levels": self.levels(), "backend": self.backend,
                 "audio_errors": dict(self.audio_errors)}
