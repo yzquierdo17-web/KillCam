@@ -816,17 +816,22 @@ class MainWindow(QMainWindow, ToastHost):
 
         def job(w):
             import urllib.request
+            best = ("", "", None)
             for repo in self.UPDATE_FEEDS:
                 try:
-                    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases?per_page=1",
-                                                 headers={"User-Agent": "Killcam"})
+                    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases?per_page=40",
+                                                 headers={"User-Agent": "Killcam", "Accept": "application/vnd.github+json"})
                     with urllib.request.urlopen(req, timeout=8) as r:
-                        rel = json.loads(r.read())[0]
-                    asset = next((a for a in rel.get("assets", []) if a["name"].startswith("KillcamSetup")), None)
-                    return rel.get("name", ""), rel.get("html_url", ""), asset
+                        rels = json.loads(r.read())
                 except Exception:
                     continue
-            return "", "", None
+                for rel in rels:                       # newest *version*, not the first in GitHub's list
+                    if rel.get("draft"):
+                        continue
+                    asset = next((a for a in rel.get("assets", []) if a["name"].startswith("KillcamSetup")), None)
+                    if asset and self._ver(asset["name"]) > self._ver(best[2]["name"] if best[2] else ""):
+                        best = (f"Killcam {'.'.join(map(str, self._ver(asset['name'])))}", rel.get("html_url", ""), asset)
+            return best
         w = Worker(job)
         w.done.connect(self._update_result); self.workers.append(w); w.start()
         QTimer.singleShot(6 * 3600 * 1000, self._check_updates)        # and again every few hours
