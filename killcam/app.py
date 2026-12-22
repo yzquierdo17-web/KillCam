@@ -901,15 +901,54 @@ class MainWindow(QMainWindow, ToastHost):
         QDesktopServices.openUrl(QUrl(getattr(self, "_update_url", "https://github.com/yzquierdo17-web/KillCam/releases")))
 
     # ======================================================== startup & storage
+    def apply_admin(self) -> bool:
+        """'Run as administrator' compatibility flag. Returns True if Killcam must restart to apply it."""
+        if not engine.IS_WIN or not getattr(sys, "frozen", False):
+            return False
+        from .recorder import is_admin
+        want = bool(self.settings.get("run_admin"))
+        try:
+            import winreg
+            k = winreg.CreateKey(winreg.HKEY_CURRENT_USER,
+                                 r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers")
+            if want:
+                winreg.SetValueEx(k, sys.executable, 0, winreg.REG_SZ, "~ RUNASADMIN")
+            else:
+                try:
+                    winreg.DeleteValue(k, sys.executable)
+                except FileNotFoundError:
+                    pass
+            winreg.CloseKey(k)
+        except Exception as e:
+            self.toast(f"Couldn't change Run as administrator: {e}", "warn")
+            return False
+        return want and not is_admin()
+
+    def restart_elevated(self):
+        if self.recorder and self.recorder.recording():
+            self.toast("Stop recording first", "warn"); return
+        if not self._confirm_discard():
+            return
+        self._discard_ok = True
+        import ctypes
+        if ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, "", None, 1) > 32:
+            self._quitting = True
+            self.close(); QApplication.quit()
+
     def apply_autostart(self):
-        """Start with Windows (HKCU Run key) — quietly in the tray."""
+        """Start with Windows — quietly in the tray. As administrator this needs a logon task (Windows won't
+        elevate programs from the Run key)."""
         if not engine.IS_WIN or not getattr(sys, "frozen", False):
             return
+        from .recorder import is_admin
+        import subprocess
+        on = bool(self.settings.get("autostart"))
+        admin_task = on and self.settings.get("run_admin") and is_admin()
         try:
             import winreg
             k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0,
                                winreg.KEY_SET_VALUE)
-            if self.settings.get("autostart"):
+            if on and not admin_task:
                 winreg.SetValueEx(k, "Killcam", 0, winreg.REG_SZ, f'"{sys.executable}" --tray')
             else:
                 try:
@@ -917,6 +956,13 @@ class MainWindow(QMainWindow, ToastHost):
                 except FileNotFoundError:
                     pass
             winreg.CloseKey(k)
+            if admin_task:
+                subprocess.run(["schtasks", "/Create", "/TN", "Killcam", "/TR", f'"{sys.executable}" --tray',
+                                "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"], capture_output=True,
+                               creationflags=engine._NO_WINDOW, stdin=subprocess.DEVNULL)
+            elif is_admin():
+                subprocess.run(["schtasks", "/Delete", "/TN", "Killcam", "/F"], capture_output=True,
+                               creationflags=engine._NO_WINDOW, stdin=subprocess.DEVNULL)
         except Exception as e:
             self.toast(f"Couldn't change Start with Windows: {e}", "warn")
 
@@ -1170,6 +1216,7 @@ class MainWindow(QMainWindow, ToastHost):
         d = SettingsDialog(self.settings, self)
         if d.exec():
             self.apply_hw_accel()
+            need_restart = self.apply_admin()
             self.apply_autostart()
             self.enforce_storage()
             rp = self.panels["record"]
@@ -1178,6 +1225,12 @@ class MainWindow(QMainWindow, ToastHost):
             self.settings["rec"] = asdict_safe(rp.cfg)
             self._save_settings(); self.panels["ai"].refresh(); self.panels["captions"].refresh()
             self.apply_rec_config()
+            if need_restart:
+                from PySide6.QtWidgets import QMessageBox
+                if QMessageBox.question(self, "Restart as administrator",
+                                        "Restart Killcam as administrator now so recording gets GPU priority?") \
+                        == QMessageBox.Yes:
+                    self.restart_elevated()
             self.toast("Settings saved", "ok", 1500)
 
     # ======================================================== files

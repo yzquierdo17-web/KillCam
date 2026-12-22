@@ -288,6 +288,11 @@ class SettingsDialog(QDialog):
         self.renc.setEnabled(self.hw.isChecked())
         self.hw.toggled.connect(self.renc.setEnabled)
         h.addRow("Recording encoder", self.renc)
+        self.admin = QCheckBox("Run Killcam as administrator (GPU priority for recording)")
+        self.admin.setChecked(settings.get("run_admin", False))
+        self.admin.setToolTip("Lets the recorder keep a full 60/120 fps while a game uses 100% of the GPU — the same "
+                              "thing OBS asks for. Windows will ask for permission when Killcam starts.")
+        h.addRow("", self.admin)
         lay.addLayout(h)
         # ---- general
         lay.addWidget(section("General"))
@@ -355,6 +360,7 @@ class SettingsDialog(QDialog):
         self.settings["proxy_mode"] = self.proxy.currentData()
         self.settings["hw_accel"] = self.hw.isChecked()
         self.settings.setdefault("rec", {})["encoder"] = self.renc.currentData() if self.hw.isChecked() else "libx264"
+        self.settings["run_admin"] = self.admin.isChecked()
         self.settings["autostart"] = self.autostart.isChecked()
         self.settings["close_to_tray"] = self.totray.isChecked()
         self.settings["storage_gb"] = self.store.currentData()

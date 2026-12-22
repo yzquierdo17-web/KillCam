@@ -16,6 +16,7 @@ from __future__ import annotations
 import csv
 import glob
 import collections
+import ctypes
 import functools
 import math
 import os
@@ -257,6 +258,32 @@ def has_option(filt: str, opt: str) -> bool:
     return f" {opt} " in filter_help(filt) or f"\n  {opt} " in filter_help(filt)
 
 
+def is_admin() -> bool:
+    if not engine.IS_WIN:
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def set_gpu_priority(proc) -> str:
+    """Give the capture/encode process priority on the GPU so a game using 100% of the card can't starve it
+    (the same thing OBS does). REALTIME/HIGH need Killcam to run as administrator."""
+    if not engine.IS_WIN or proc is None:
+        return ""
+    try:
+        f = ctypes.windll.gdi32.D3DKMTSetProcessSchedulingPriorityClass
+        f.argtypes = [ctypes.c_void_p, ctypes.c_int]; f.restype = ctypes.c_long
+        h = int(proc._handle)
+        for level, name in ((5, "realtime"), (4, "high"), (3, "above normal")):
+            if f(h, level) == 0:
+                return name
+    except Exception:
+        pass
+    return ""
+
+
 def _even(x: float) -> int:
     return max(2, int(round(x / 2)) * 2)
 
@@ -403,6 +430,7 @@ class VideoCapture:
         flags = engine._NO_WINDOW | (0x00008000 if engine.IS_WIN else 0)    # ABOVE_NORMAL_PRIORITY_CLASS
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=True, encoding="utf-8", errors="replace", creationflags=flags)
+        self.gpu_priority = set_gpu_priority(self.proc)
         threading.Thread(target=self._read, daemon=True).start()
         threading.Thread(target=lambda: self.err.extend(self.proc.stderr), daemon=True).start()
 
@@ -893,6 +921,7 @@ class Recorder:
                                          self.replay_game if self.replay_active() else None)) else "",
                 "fps": cap.fps if cap else 0.0, "drops": cap.drops if cap else 0,
                 "real_fps": cap.real_fps if cap else 0.0,
+                "gpu_priority": getattr(cap, "gpu_priority", "") if cap else "",
                 "stalled": bool(cap and cap.backend == "gfxcapture" and getattr(cap, "stalled_since", 0)),
                 "encoder": (cap.encoder + (" · zero-copy" if cap.zero_copy else "")
                             + (" · game window" if cap.backend == "gfxcapture" else "")) if cap else "", "levels": self.levels(), "backend": self.backend,

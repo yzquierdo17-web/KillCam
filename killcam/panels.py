@@ -803,6 +803,14 @@ class RecordPanel(Panel):
         m.addRow("Game", self.game_lvl); m.addRow("Voice", self.voice_lvl); m.addRow("Mic", self.mic_lvl)
         cl.addLayout(m)
         self.health = muted("", False); cl.addWidget(self.health)
+        self.tips = QLabel("<b>Capture below your frame rate?</b> The game is using the whole graphics card, so Windows "
+                           "has no time left to hand frames to the recorder.<br>"
+                           "• Settings → Performance → <b>Run Killcam as administrator</b> (gives recording GPU priority, "
+                           "like OBS)<br>• In the game, use <b>Fullscreen</b> or <b>Fullscreen Borderless</b>, not Windowed<br>"
+                           "• Cap the game's frame rate a little below your monitor's refresh rate")
+        self.tips.setWordWrap(True); self.tips.setStyleSheet("color:#FFD8A8;background:rgba(255,146,43,0.10);"
+                                                             "border-radius:8px;padding:8px;")
+        self.tips.hide(); cl.addWidget(self.tips)
         self.lay.addWidget(card)
 
         # ---- game capture & auto sessions
@@ -1071,6 +1079,13 @@ class RecordPanel(Panel):
         if rec or rep:
             real = st.get("real_fps", 0) or st["fps"]
             warn = "⚠ capture frozen — switching to screen capture · " if st.get("stalled") else ""
+            if st.get("gpu_priority") in ("realtime", "high"):
+                warn += "GPU priority ✓ · "
+            low = bool(engine.IS_WIN and real and real < 0.8 * self.cfg.fps)
+            self._low_n = (getattr(self, "_low_n", 0) + 1) if low else 0
+            self.tips.setVisible(self._low_n > 12)            # sustained (~3 s), not a static menu blip
+            if low:
+                warn += "⚠ below target — see tips · "
             self.health.setText(f"{warn}{real:.0f} fps captured · {st['drops']} dropped · {' · '.join([engine.ENCODERS.get(st['encoder'].split(' · ')[0], st['encoder'].split(' · ')[0])] + st['encoder'].split(' · ')[1:])}")
         else:
             self.health.setText("")
